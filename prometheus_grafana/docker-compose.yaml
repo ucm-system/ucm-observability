@@ -3,21 +3,30 @@ services:
   prometheus:
     image: prom/prometheus:latest
     container_name: prometheus_server
+    # 服务器重启后自动拉起监控栈
+    restart: unless-stopped
+    # Linux 下让容器内的 host.docker.internal 指向宿主机,
+    # 默认 vLLM 地址 host.docker.internal:8000 才能被抓取到
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "9090:9090"   # the default port used by Prometheus
     volumes:
-      - ${PWD}/prometheus.yml:/etc/prometheus/prometheus.yml # mount Prometheus config file
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro # mount Prometheus config file
+      - ./prom-data:/prometheus # Prometheus TSDB 数据持久化, compose down 后保留历史指标
 
   grafana:
     image: grafana/grafana:latest
     container_name: grafana_server
+    restart: unless-stopped
 
     ports:
       - "3000:3000" # the default port used by Grafana
     volumes:
-      - ${PWD}/grafana-datasource.yml:/etc/grafana/provisioning/datasources/datasource.yml
-      - ${PWD}/grafana-dashboard-provider.yml:/etc/grafana/provisioning/dashboards/provider.yml
-      - ${PWD}/dashboards:/var/lib/grafana/dashboards
+      - ./grafana-datasource.yml:/etc/grafana/provisioning/datasources/datasource.yml
+      - ./grafana-dashboard-provider.yml:/etc/grafana/provisioning/dashboards/provider.yml
+      - ./dashboards:/var/lib/grafana/dashboards
+      - ./grafana-data:/var/lib/grafana # Grafana 数据持久化 (用户/看板修改), compose down 后不丢失
     environment:
       - GF_SECURITY_ADMIN_PASSWORD=admin
       - GF_USERS_ALLOW_SIGN_UP=false
