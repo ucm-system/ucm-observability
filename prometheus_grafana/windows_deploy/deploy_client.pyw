@@ -68,6 +68,15 @@ IMAGE_DOWNLOAD_URLS = {
 # Remote host helpers (paramiko)
 # ---------------------------------------------------------------------------
 
+def merge_output(out, err):
+    """将 stdout 与 stderr 合并为用于展示的文本 (不用于逻辑判断)。"""
+    out = (out or "").strip()
+    err = (err or "").strip()
+    if out and err:
+        return out + "\n" + err
+    return out or err
+
+
 class RemoteHost:
     def __init__(self):
         self.client = None
@@ -80,6 +89,9 @@ class RemoteHost:
         return t is not None and t.is_active()
 
     def connect(self, host, port, user, password):
+        # 先关闭已有连接, 避免反复"连接测试"时旧连接泄漏、
+        # 触发服务器 sshd MaxStartups 限制
+        self.close()
         client = paramiko.SSHClient()
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         client.connect(
@@ -98,11 +110,15 @@ class RemoteHost:
             self.client = None
 
     def run(self, command, timeout=180):
+        if self.client is None:
+            raise RuntimeError("SSH 连接未建立或已断开")
         stdin, stdout, stderr = self.client.exec_command(command, timeout=timeout)
         code = stdout.channel.recv_exit_status()
         out = stdout.read().decode("utf-8", "replace")
         err = stderr.read().decode("utf-8", "replace")
-        return code, (out + err)
+        # 注意: 不要把 stderr 拼进 out。调用方基于 stdout 判断命令输出
+        # (如镜像存在性检测), stderr 的警告噪音会造成误判。
+        return code, out, err
 
     def upload_dir(self, local_dir, remote_dir, log=None):
         sftp = self.client.open_sftp()
@@ -163,13 +179,25 @@ class DeployApp(tk.Tk):
 
         self.remote = RemoteHost()
         self.deploying = False
+        self._connecting = False
+        self._deps_ready = False
         self.deployments = {}
 
         self._build_ui()
         self._load_images_from_compose()
-        self.after(500, self._ensure_dependencies)
+        # 依赖自动安装放到后台线程执行, 避免阻塞 Tk 主循环导致窗口"未响应"
+        self.after(500, self._start_dependency_check)
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _set_busy(self, busy):
+        """部署/卸载进行期间统一禁用所有会干扰后台线程的按钮。"""
+        state = "disabled" if busy else "normal"
+        self.btn_deploy.config(state=state)
+        self.btn_uninstall.config(state=state)
+        self.btn_disconnect.config(state=state)
+        if not busy and not self._connecting:
+            self.btn_connect.config(state=state, text="连接测试")
 
     # ---- UI building ------------------------------------------------------
 
@@ -406,7 +434,12 @@ class DeployApp(tk.Tk):
             cmd += pkgs
             self.log(f"\u6267\u884c: pip install {' '.join(pkgs)}", "info")
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            # 显式指定 UTF-8 解码: text=True 在中文 Windows 上默认用 GBK,
+            # 解码 pip 的 UTF-8 输出会乱码甚至抛 UnicodeDecodeError
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=300,
+            )
             out = (proc.stdout or "").strip()
             err = (proc.stderr or "").strip()
             for text in [out, err]:
@@ -425,24 +458,41 @@ class DeployApp(tk.Tk):
             self.log(f"pip install \u5f02\u5e38: {e}", "error")
         return False
 
+    def _start_dependency_check(self):
+        """在后台线程执行依赖检查/安装, 避免 pip 阻塞 Tk 主循环。"""
+        threading.Thread(target=self._ensure_dependencies, daemon=True).start()
+
     def _ensure_dependencies(self):
-        if getattr(sys, "frozen", False):
-            self.log("\u4f9d\u8d56\u68c0\u67e5: Python \u8fd0\u884c\u65f6\u5df2\u5185\u7f6e\u5728 exe \u4e2d", "ok")
-            return
-        missing = self._detect_missing_deps()
-        if not missing:
-            self.log("\u4f9d\u8d56\u68c0\u67e5\u901a\u8fc7: paramiko, PyYAML", "ok")
-            return
-        self.log(f"\u68c0\u6d4b\u5230\u7f3a\u5c11\u4f9d\u8d56: {', '.join(missing)}, \u5f00\u59cb\u81ea\u52a8\u5b89\u88c5...", "warn")
-        if self._pip_install(missing):
-            self._reload_missing()
-            still = self._detect_missing_deps()
-            if still:
-                self.log(f"\u5b89\u88c5\u5b8c\u6210\u4f46\u4ecd\u6709\u4f9d\u8d56\u7f3a\u5931: {', '.join(still)}", "error")
+        try:
+            if getattr(sys, "frozen", False):
+                self.log("\u4f9d\u8d56\u68c0\u67e5: Python \u8fd0\u884c\u65f6\u5df2\u5185\u7f6e\u5728 exe \u4e2d", "ok")
+                self._deps_ready = True
+                return
+            missing = self._detect_missing_deps()
+            if not missing:
+                self.log("\u4f9d\u8d56\u68c0\u67e5\u901a\u8fc7: paramiko, PyYAML", "ok")
+                self._deps_ready = True
+                return
+            self.log(f"\u68c0\u6d4b\u5230\u7f3a\u5c11\u4f9d\u8d56: {', '.join(missing)}, \u5f00\u59cb\u81ea\u52a8\u5b89\u88c5...", "warn")
+            if self._pip_install(missing):
+                self._reload_missing()
+                still = self._detect_missing_deps()
+                if still:
+                    self.log(f"\u5b89\u88c5\u5b8c\u6210\u4f46\u4ecd\u6709\u4f9d\u8d56\u7f3a\u5931: {', '.join(still)}", "error")
+                else:
+                    self.log("\u4f9d\u8d56\u5b89\u88c5\u6210\u529f", "ok")
+                    self._deps_ready = True
+                    # 启动时 yaml 缺失会导致 _load_images_from_compose 静默失败,
+                    # 依赖就绪后重新回填镜像名称与端口
+                    if not self.var_img_prom.get() and not self.var_img_graf.get():
+                        self.after(0, self._load_images_from_compose)
+                        self.log("已重新读取 docker-compose.yaml 回填镜像信息", "info")
             else:
-                self.log("\u4f9d\u8d56\u5b89\u88c5\u6210\u529f", "ok")
-        else:
-            self.log("\u4f9d\u8d56\u5b89\u88c5\u5931\u8d25, \u8bf7\u624b\u52a8\u6267\u884c: pip install -r requirements.txt", "error")
+                self.log("\u4f9d\u8d56\u5b89\u88c5\u5931\u8d25, \u8bf7\u624b\u52a8\u6267\u884c: pip install -r requirements.txt", "error")
+        finally:
+            if not self._deps_ready:
+                self._deps_ready = True  # 安装已结束(无论成败), 允许 on_deploy 给出明确提示
+                self.after(0, lambda: self.btn_deploy.config(state="normal"))
 
     # ---- Modal dialogs from worker thread ---------------------------------
 
@@ -592,8 +642,11 @@ class DeployApp(tk.Tk):
     # ---- UI action handlers -----------------------------------------------
 
     def on_test_connect(self):
-        if self.deploying:
+        if self.deploying or self._connecting:
             return
+        self._connecting = True
+        # 测试期间禁用按钮并给出按钮级反馈, 防止连点造成并发连接/状态竞争
+        self.btn_connect.config(state="disabled", text="测试中...")
         self.set_status("\u6b63\u5728\u6d4b\u8bd5\u8fde\u63a5...")
         t = threading.Thread(target=self._test_worker, daemon=True)
         t.start()
@@ -602,7 +655,7 @@ class DeployApp(tk.Tk):
         try:
             self._connect_from_ui()
             self.log("SSH 连接成功", "ok")
-            code, out = self.remote.run("docker --version")
+            code, out, err = self.remote.run("docker --version")
             if code == 0 and out.strip():
                 ver = out.strip().splitlines()[0]
                 self.log(f"远程 docker: {ver}")
@@ -617,8 +670,20 @@ class DeployApp(tk.Tk):
         except Exception as e:
             self.log(f"连接失败: {e}", "error")
             self.set_status("连接失败")
+        finally:
+            self._connecting = False
+            if not self.deploying:
+                self.after(0, lambda: self.btn_connect.config(state="normal", text="连接测试"))
 
     def on_disconnect(self):
+        # 部署/卸载进行中断开连接会导致部署线程中途失败、
+        # 远程残留半部署状态, 因此忙时禁止断开 (按钮同时被 _set_busy 禁用)
+        if self.deploying:
+            messagebox.showwarning(
+                "操作无效",
+                "部署/卸载正在进行中，请等待完成后再断开连接。",
+            )
+            return
         self.remote.close()
         self.var_status.set("已断开")
         self.log("已断开连接", "info")
@@ -653,7 +718,7 @@ class DeployApp(tk.Tk):
     def _detect_existing_deployments(self):
         fmt = '{{.Names}}|{{.Status}}|{{.Ports}}|{{.Label "com.docker.compose.project.working_dir"}}'
         cmd = "docker ps -a --format " + shlex.quote(fmt)
-        code, out = self.remote.run(cmd, timeout=60)
+        code, out, _err = self.remote.run(cmd, timeout=60)
         if code != 0:
             self.log("docker ps 执行失败，无法探测已部署服务", "warn")
             return []
@@ -704,6 +769,14 @@ class DeployApp(tk.Tk):
     def on_uninstall_selected_deployment(self):
         if self.deploying:
             return
+        if not self.remote.is_connected():
+            # 断开/掉线后列表可能仍有残留条目, 此时执行会抛出
+            # NoneType 内部异常, 提前给出友好提示
+            messagebox.showwarning(
+                "未连接",
+                "SSH 连接已断开，请先重新连接服务器，再执行卸载。",
+            )
+            return
         sel = self.tree_dep.selection()
         if not sel:
             messagebox.showinfo("提示", "请先在列表中选择一个服务")
@@ -718,31 +791,33 @@ class DeployApp(tk.Tk):
         ):
             return
         self.deploying = True
-        self.btn_deploy.config(state="disabled")
-        self.btn_uninstall.config(state="disabled")
+        self._set_busy(True)
         threading.Thread(target=self._uninstall_selected_worker, args=(d,), daemon=True).start()
 
     def _uninstall_selected_worker(self, d):
         try:
             if d.get("workdir"):
                 qdir = shlex.quote(d["workdir"])
-                code, out = self.remote.run(f"cd {qdir} && {self.remote.compose_cmd} down", timeout=300)
-                if out.strip():
-                    self.log(out.strip())
+                code, out, err = self.remote.run(f"cd {qdir} && {self.remote.compose_cmd} down", timeout=300)
+                merged = merge_output(out, err)
+                if merged:
+                    self.log(merged)
                 if code == 0:
                     self.log(f"已卸载 compose 项目: {d['workdir']}", "ok")
                 else:
                     self.log("docker compose down 失败，改为直接移除容器 ...", "warn")
-                    code, out = self.remote.run(f"docker rm -f {shlex.quote(d['name'])}", timeout=120)
-                    if out.strip():
-                        self.log(out.strip())
+                    code, out, err = self.remote.run(f"docker rm -f {shlex.quote(d['name'])}", timeout=120)
+                    merged = merge_output(out, err)
+                    if merged:
+                        self.log(merged)
                     if code != 0:
                         raise RuntimeError(f"移除容器 {d['name']} 失败")
                     self.log(f"已移除容器 {d['name']}", "ok")
             else:
-                code, out = self.remote.run(f"docker rm -f {shlex.quote(d['name'])}", timeout=120)
-                if out.strip():
-                    self.log(out.strip())
+                code, out, err = self.remote.run(f"docker rm -f {shlex.quote(d['name'])}", timeout=120)
+                merged = merge_output(out, err)
+                if merged:
+                    self.log(merged)
                 if code != 0:
                     raise RuntimeError(f"移除容器 {d['name']} 失败")
                 self.log(f"已移除容器 {d['name']}", "ok")
@@ -752,24 +827,31 @@ class DeployApp(tk.Tk):
             self.notify("卸载失败", str(e))
         finally:
             self.deploying = False
-            self.after(0, lambda: (self.btn_deploy.config(state="normal"), self.btn_uninstall.config(state="normal")))
-            self._detect_and_refresh()
+            self.after(0, self._set_busy, False)
+            if self.remote.is_connected():
+                self._detect_and_refresh()
 
     def on_deploy(self):
         if self.deploying:
             return
         if paramiko is None or yaml is None:
-            self.log("\u5c1d\u8bd5\u81ea\u52a8\u5b89\u88c5\u4f9d\u8d56...", "warn")
-            self._pip_install(None)
-            self._reload_missing()
-        if paramiko is None or yaml is None:
-            messagebox.showerror(
-                "\u7f3a\u5c11\u4f9d\u8d56",
-                "\u81ea\u52a8\u5b89\u88c5\u5931\u8d25\uff0c\u8bf7\u624b\u52a8\u6267\u884c:\npip install -r requirements.txt",
-            )
+            # 依赖已在启动时于后台线程自动安装; 此处不再同步执行 pip,
+            # 避免阻塞 GUI 主线程 (窗口未响应)。
+            if not self._deps_ready:
+                messagebox.showinfo(
+                    "依赖安装中",
+                    "依赖正在后台自动安装，请稍候片刻后再点击“开始部署”。\n"
+                    "若长时间无进展或安装失败，请手动执行:\n"
+                    "pip install -r requirements.txt",
+                )
+            else:
+                messagebox.showerror(
+                    "缺少依赖",
+                    "自动安装失败，请手动执行:\npip install -r requirements.txt",
+                )
             return
         self.deploying = True
-        self.btn_deploy.config(state="disabled")
+        self._set_busy(True)
         t = threading.Thread(target=self._deploy_worker, daemon=True)
         t.start()
 
@@ -785,8 +867,7 @@ class DeployApp(tk.Tk):
         if not messagebox.askyesno("\u786e\u8ba4\u5378\u8f7d", "\u5c06\u6267\u884c docker compose down \u505c\u6b62\u5e76\u79fb\u9664\u5bb9\u5668\uff0c\u662f\u5426\u7ee7\u7eed\uff1f"):
             return
         self.deploying = True
-        self.btn_deploy.config(state="disabled")
-        self.btn_uninstall.config(state="disabled")
+        self._set_busy(True)
         t = threading.Thread(target=self._uninstall_worker, daemon=True)
         t.start()
 
@@ -799,19 +880,21 @@ class DeployApp(tk.Tk):
             self.notify("\u5378\u8f7d\u5931\u8d25", str(e))
         finally:
             self.deploying = False
-            self.after(0, lambda: (self.btn_deploy.config(state="normal"), self.btn_uninstall.config(state="normal")))
-            self._detect_and_refresh()
+            self.after(0, self._set_busy, False)
+            if self.remote.is_connected():
+                self._detect_and_refresh()
 
     def _run_uninstall(self):
         self.log("==== \u5f00\u59cb\u5378\u8f7d ====")
-        code, out = self.remote.run("echo $HOME")
+        code, out, _err = self.remote.run("echo $HOME")
         home_dir = out.strip()
         remote_dir = home_dir + "/ucm-observability"
         self.log(f"\u5378\u8f7d\u76ee\u5f55: {remote_dir}")
         qdir = shlex.quote(remote_dir)
-        code, out = self.remote.run(f"cd {qdir} && {self.remote.compose_cmd} down", timeout=180)
-        if out.strip():
-            self.log(out.strip())
+        code, out, err = self.remote.run(f"cd {qdir} && {self.remote.compose_cmd} down", timeout=180)
+        merged = merge_output(out, err)
+        if merged:
+            self.log(merged)
         if code != 0:
             self.log("\u8b66\u544a: docker compose down \u8fd4\u56de\u975e\u96f6\u72b6\u6001", "warn")
         else:
@@ -827,7 +910,7 @@ class DeployApp(tk.Tk):
             self.notify("\u90e8\u7f72\u5931\u8d25", str(e))
         finally:
             self.deploying = False
-            self.after(0, lambda: self.btn_deploy.config(state="normal"))
+            self.after(0, self._set_busy, False)
 
     def _connect_from_ui(self):
         host = self.var_host.get().strip()
@@ -862,9 +945,9 @@ class DeployApp(tk.Tk):
             self.set_status(f"\u5df2\u8fde\u63a5 {user}@{host}")
 
         # 2. Check docker
-        code, out = self.remote.run("docker --version")
-        if code != 0:
-            raise RuntimeError("\u8fdc\u7a0b\u670d\u52a1\u5668\u672a\u5b89\u88c5 docker")
+        code, out, _err = self.remote.run("docker --version")
+        if code != 0 or not out.strip():
+            raise RuntimeError("\u8fdc\u7a0b\u670d\u52a1\u5668\u672a\u5b89\u88c5 docker \u6216\u65e0\u6cd5\u6267\u884c docker \u547d\u4ee4")
         self.log(f"docker: {out.strip().splitlines()[-1]}")
 
         # 3. Check compose
@@ -880,18 +963,21 @@ class DeployApp(tk.Tk):
                 continue
             q = shlex.quote(self._normalize_image(image))
             cmd = f"docker images --filter reference={q} --format '{{{{.Repository}}}}:{{{{.Tag}}}}'"
-            code, out = self.remote.run(cmd)
+            # 镜像存在性只依据 stdout 判断, stderr 的 daemon 警告不参与判断
+            code, out, err = self.remote.run(cmd)
             if code == 0 and out.strip():
                 self.log(f"镜像存在: {image}  (服务: {svc})", "ok")
             else:
                 self.log(f"镜像不存在: {image}  (服务: {svc})", "warn")
+                if code != 0 and err.strip():
+                    self.log(f"docker images 命令告警: {err.strip()[:300]}", "warn")
                 missing.append((svc, image))
         if missing:
             self.log("部分镜像不存在，尝试在服务器上搜索相近镜像 ...", "info")
         for svc, image in missing:
             keyword = "prometheus" if "prom" in svc.lower() else svc.lower()
             cmd2 = f"docker images --format '{{{{.Repository}}}}:{{{{.Tag}}}}' | grep -i {shlex.quote(keyword)}"
-            code2, out2 = self.remote.run(cmd2)
+            code2, out2, _err2 = self.remote.run(cmd2)
             candidates = [l.strip() for l in out2.splitlines() if l.strip()]
             if candidates:
                 self.log(f"搜索到相近镜像: {', '.join(candidates)}", "info")
@@ -955,7 +1041,7 @@ class DeployApp(tk.Tk):
             self.log("\u6587\u4ef6\u7f16\u6392\u5b8c\u6210", "ok")
 
             # 8. Upload
-            code, out = self.remote.run("echo $HOME")
+            code, out, _err = self.remote.run("echo $HOME")
             home_dir = out.strip()
             remote_dir = home_dir + "/ucm-observability"
             self.log(f"\u4e0a\u4f20\u6587\u4ef6\u5230 {remote_dir} ...")
@@ -964,22 +1050,25 @@ class DeployApp(tk.Tk):
 
             # 9. docker compose up
             qdir = shlex.quote(remote_dir)
-            code, out = self.remote.run(f"cd {qdir} && {self.remote.compose_cmd} up -d", timeout=600)
-            if out.strip():
-                self.log(out.strip())
+            code, out, err = self.remote.run(f"cd {qdir} && {self.remote.compose_cmd} up -d", timeout=600)
+            merged = merge_output(out, err)
+            if merged:
+                self.log(merged)
             if code != 0:
-                logs = self.remote.run(f"cd {qdir} && {self.remote.compose_cmd} logs --tail=200", timeout=120)[1]
+                _, lout, lerr = self.remote.run(f"cd {qdir} && {self.remote.compose_cmd} logs --tail=200", timeout=120)
                 self.log("===== docker compose \u5931\u8d25\u65e5\u5fd7 =====", "error")
-                self.log(logs, "error")
+                self.log(merge_output(lout, lerr), "error")
                 raise RuntimeError("docker compose up \u5931\u8d25, \u8be6\u89c1\u65e5\u5fd7")
 
             # 10. Verify
-            code, out = self.remote.run(f"cd {qdir} && {self.remote.compose_cmd} ps", timeout=60)
-            self.log(out.strip())
+            code, out, err = self.remote.run(f"cd {qdir} && {self.remote.compose_cmd} ps", timeout=60)
+            merged = merge_output(out, err)
+            if merged:
+                self.log(merged)
             if not self._verify_containers(out):
-                logs = self.remote.run(f"cd {qdir} && {self.remote.compose_cmd} logs --tail=200", timeout=120)[1]
+                _, lout, lerr = self.remote.run(f"cd {qdir} && {self.remote.compose_cmd} logs --tail=200", timeout=120)
                 self.log("===== \u5bb9\u5668\u672a\u6b63\u5e38\u542f\u52a8 =====", "error")
-                self.log(logs, "error")
+                self.log(merge_output(lout, lerr), "error")
                 raise RuntimeError("\u5bb9\u5668\u672a\u80fd\u6b63\u5e38\u542f\u52a8")
 
             # 11. Done
@@ -1012,11 +1101,11 @@ class DeployApp(tk.Tk):
         return m
 
     def _ensure_compose_cmd(self):
-        code, _ = self.remote.run("docker compose version", timeout=30)
+        code, _, _ = self.remote.run("docker compose version", timeout=30)
         if code == 0:
             self.remote.compose_cmd = "docker compose"
             return True
-        code, _ = self.remote.run("docker-compose --version", timeout=30)
+        code, _, _ = self.remote.run("docker-compose --version", timeout=30)
         if code == 0:
             self.remote.compose_cmd = "docker-compose"
             return True
@@ -1027,16 +1116,18 @@ class DeployApp(tk.Tk):
             "选择镜像包",
             f"请选择服务 [{svc}] 需要的镜像包文件 (.tar / .tar.gz):\n"
             f"可从以下地址下载:\n  - {IMAGE_DOWNLOAD_URLS.get(svc, IMAGE_DOWNLOAD_URLS['grafana'])}",
-            [("镜像包 (*.tar;*.tar.gz;*.tgz)", "*.tar;*.tar.gz;*.tgz"), ("所有文件 (*.*)", "*.*")],
+            # tkinter filedialog 的多个通配符必须用空格分隔, 分号会导致过滤器失效
+            [("镜像包 (*.tar *.tar.gz *.tgz)", "*.tar *.tar.gz *.tgz"), ("所有文件 (*.*)", "*.*")],
         )
         if not tar_path:
             self.log("未选择镜像包", "warn")
             return False
 
-        _, before = self.remote.run("docker images --format '{{.Repository}}:{{.Tag}}'")
+        # 镜像列表只取 stdout, 避免 stderr 噪音进入集合影响前后对比
+        _, before, _err = self.remote.run("docker images --format '{{.Repository}}:{{.Tag}}'")
         before_set = {l.strip() for l in before.splitlines() if l.strip()}
 
-        code, out = self.remote.run("echo $HOME")
+        code, out, _e = self.remote.run("echo $HOME")
         home_dir = out.strip()
         fname = os.path.basename(tar_path).replace('"', "").replace("'", "")
         remote_path = f"{home_dir}/ucm-observability/images/{fname}"
@@ -1051,14 +1142,15 @@ class DeployApp(tk.Tk):
         else:
             load_cmd = f"docker load -i {qpath}"
         self.log(f"执行: {load_cmd}")
-        code, out = self.remote.run(load_cmd, timeout=3600)
-        if out.strip():
-            self.log(out.strip())
+        code, out, err = self.remote.run(load_cmd, timeout=3600)
+        merged = merge_output(out, err)
+        if merged:
+            self.log(merged)
         if code != 0:
             self.log("docker load 执行失败", "error")
             return False
 
-        _, after = self.remote.run("docker images --format '{{.Repository}}:{{.Tag}}'")
+        _, after, _err2 = self.remote.run("docker images --format '{{.Repository}}:{{.Tag}}'")
         after_set = {l.strip() for l in after.splitlines() if l.strip()}
         if required_image in after_set:
             self.log(f"镜像导入成功: {required_image}", "ok")
@@ -1077,13 +1169,13 @@ class DeployApp(tk.Tk):
                 new_images,
             )
         if target:
-            code, out = self.remote.run(
+            code, out, err = self.remote.run(
                 f"docker tag {shlex.quote(target)} {shlex.quote(required_image)}", timeout=60
             )
             if code == 0:
                 self.log(f"已将 {target} 标记为 {required_image}", "ok")
                 return True
-            self.log(f"docker tag 失败: {out.strip()}", "error")
+            self.log(f"docker tag 失败: {merge_output(out, err)}", "error")
             return False
         self.log(f"导入后未发现所需镜像 {required_image}", "error")
         return False
@@ -1159,14 +1251,14 @@ class DeployApp(tk.Tk):
         ports = self._collect_host_ports()
         if not ports:
             return
-        code, out = self.remote.run("ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null")
+        code, out, _err = self.remote.run("ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null")
         listening = self._parse_listening_ports(out)
         busy = [p for p in ports if p in listening]
         if not busy:
             self.log(f"\u7aef\u53e3\u68c0\u67e5\u901a\u8fc7: {', '.join(map(str, ports))} \u5747\u7a7a\u95f2", "ok")
             return
         busy = sorted(set(busy))
-        code, out2 = self.remote.run("docker ps --format '{{.Ports}}'")
+        code, out2, _err2 = self.remote.run("docker ps --format '{{.Ports}}'")
         own = self._parse_docker_ports(out2)
         remaining = [p for p in busy if p not in own]
         if remaining:
@@ -1238,6 +1330,14 @@ class DeployApp(tk.Tk):
         return all(s in ("Up ", "running", "healthy") for s in statuses)
 
     def _on_close(self):
+        # 部署/卸载进行中关闭窗口会硬杀 worker 线程, 远程可能残留
+        # 半部署状态, 需要用户显式确认
+        if self.deploying:
+            if not messagebox.askyesno(
+                "部署进行中",
+                "部署/卸载正在进行中，关闭窗口可能导致远程服务器残留半部署状态。\n\n确定要关闭吗？",
+            ):
+                return
         self.remote.close()
         self.destroy()
 
