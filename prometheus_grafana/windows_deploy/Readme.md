@@ -41,11 +41,17 @@ python -m PyInstaller --noconfirm --onefile --windowed --name UCMObsDeploy ^
 ## 软件使用操作步骤
 
 1. 填写远程服务器 SSH 连接信息 (主机、端口、用户名、密码)
-2. 点击 "连接测试" 确认连接正常；连接成功后会自动探测服务器上已部署的面板服务 (见下方 "管理已部署的服务")
+   - 密码框旁提供"显示密码"勾选框；在任意 SSH 输入框按 **回车** 即可触发"连接测试"
+   - 连接成功后，连接信息 (主机/端口/用户名/镜像/端口/部署目录/vLLM 地址) 会自动保存到本地 (`%APPDATA%\ucm-observability\deploy_config.json`)，下次启动自动回填；**密码不会保存**
+2. 点击 "连接测试" 确认连接正常 (测试期间按钮显示"测试中..."并被禁用)；连接成功后会自动探测服务器上已部署的面板服务 (见下方 "管理已部署的服务")
 3. 确认容器镜像名称是否正确 (自动从 `docker-compose.yaml` 读取，一般无需修改；可点击 "下载地址" 按钮跳转到镜像包下载页面)
-4. 填写 vLLM 服务地址 (每行一个, `host:port` 格式)
-5. 点击 "开始部署"
-6. 部署成功后会自动在浏览器打开 Grafana 页面，并在日志中显示访问地址
+4. 按需修改部署目录 (默认 `~/ucm-observability`，支持 `~` 前缀与相对路径)
+5. 填写 vLLM 服务地址 (每行一个, `host:port` 格式，支持 `[IPv6]:port`)
+   - 输入过程中地址格式会**即时校验**，输入框下方实时显示每行的校验结果
+6. 点击 "开始部署"
+   - 部署前会从服务器侧探测各 vLLM 地址的可达性，不可达时给出警告与常见原因 (可选择继续或中止)
+7. 部署成功后会自动在浏览器打开 Grafana 页面，并在日志中显示访问地址
+8. 日志区每行带时间戳，点击 "导出日志" 可将全部日志另存为 `.log` 文件，便于排障归档
 
 ## 离线服务器 (无法连外网) 导入镜像
 
@@ -53,7 +59,7 @@ python -m PyInstaller --noconfirm --onefile --windowed --name UCMObsDeploy ^
 
 1. 先在有网环境下载镜像包 (可点击界面上的 "下载地址" 按钮跳转下载页)
 2. 在弹窗中选择本地 `.tar` / `.tar.gz` 镜像包文件
-3. 程序会通过 SFTP 将镜像包上传到服务器 `~/ucm-observability/images/` 并执行 `docker load` 导入
+3. 程序会通过 SFTP 将镜像包上传到服务器 `<部署目录>/images/` 并执行 `docker load` 导入
 4. 若镜像包内的镜像名与所需名称不同，程序会自动执行 `docker tag` 补齐所需名称
 
 ## 管理已部署的服务
@@ -62,6 +68,9 @@ python -m PyInstaller --noconfirm --onefile --windowed --name UCMObsDeploy ^
 - 选中某条记录后可：
   - "打开页面": 在浏览器中打开该面板的访问地址
   - "卸载选中": compose 部署的项目整体下线 (`docker compose down`)，非 compose 容器则直接 `docker rm -f` 移除
+- 底部 "卸载" 按钮与 "卸载选中" 行为一致：优先在部署目录执行 `compose down`，
+  目录不可用时自动探测并卸载服务器上已有的面板服务
+- 卸载完成后会询问是否同时删除数据目录 (`prom-data/`、`grafana-data/`)，默认保留，下次部署时历史数据可继续使用
 - 因此即使关闭程序后重新打开，只要重新连接服务器，即可再次发现并管理/卸载之前部署的服务
 
 ## pyw 图形界面
@@ -71,6 +80,9 @@ python -m PyInstaller --noconfirm --onefile --windowed --name UCMObsDeploy ^
 ```bash
 pip install -r requirements.txt
 ```
+
+> 双击运行或脚本启动时若检测到缺少依赖，会自动在后台执行 `pip install -r requirements.txt`，
+> 期间界面保持可用，安装完成后自动回填镜像信息。
 
 ### 2. 运行
 

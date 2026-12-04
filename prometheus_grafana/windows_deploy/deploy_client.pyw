@@ -17,6 +17,8 @@ import subprocess
 import tempfile
 import traceback
 import webbrowser
+import json
+import time
 import tkinter as tk
 from tkinter import ttk, scrolledtext, messagebox, filedialog
 
@@ -56,6 +58,10 @@ DASHBOARDS_DIR = os.path.join(RESOURCE_DIR, "dashboards")
 
 GRAFANA_PORT = 3000
 PROMETHEUS_PORT = 9090
+
+# 本地配置持久化 (密码永不保存)
+CONFIG_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "ucm-observability")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "deploy_config.json")
 
 # 镜像包下载地址 (离线环境可先下载镜像包, 再通过本工具上传导入)
 IMAGE_DOWNLOAD_URLS = {
@@ -185,6 +191,7 @@ class DeployApp(tk.Tk):
 
         self._build_ui()
         self._load_images_from_compose()
+        self._load_saved_config()
         # 依赖自动安装放到后台线程执行, 避免阻塞 Tk 主循环导致窗口"未响应"
         self.after(500, self._start_dependency_check)
 
@@ -217,16 +224,27 @@ class DeployApp(tk.Tk):
         self.var_port = tk.StringVar(value="22")
         self.var_user = tk.StringVar(value="root")
         self.var_password = tk.StringVar()
+        self.var_show_pwd = tk.BooleanVar(value=False)
 
-        ttk.Label(frm, text="\u4e3b\u673a:").grid(row=0, column=0, sticky="w")
-        ttk.Entry(frm, textvariable=self.var_host, width=30).grid(row=0, column=1, sticky="ew", **pad)
-        ttk.Label(frm, text="\u7aef\u53e3:").grid(row=0, column=2, sticky="w")
-        ttk.Entry(frm, textvariable=self.var_port, width=6).grid(row=0, column=3, sticky="w", **pad)
+        ttk.Label(frm, text="主机:").grid(row=0, column=0, sticky="w")
+        self.ent_host = ttk.Entry(frm, textvariable=self.var_host, width=30)
+        self.ent_host.grid(row=0, column=1, sticky="ew", **pad)
+        ttk.Label(frm, text="端口:").grid(row=0, column=2, sticky="w")
+        self.ent_port = ttk.Entry(frm, textvariable=self.var_port, width=6)
+        self.ent_port.grid(row=0, column=3, sticky="w", **pad)
 
-        ttk.Label(frm, text="\u7528\u6237\u540d:").grid(row=1, column=0, sticky="w")
-        ttk.Entry(frm, textvariable=self.var_user, width=30).grid(row=1, column=1, sticky="ew", **pad)
-        ttk.Label(frm, text="\u5bc6\u7801:").grid(row=1, column=2, sticky="w")
-        ttk.Entry(frm, textvariable=self.var_password, width=20, show="*").grid(row=1, column=3, sticky="w", **pad)
+        ttk.Label(frm, text="用户名:").grid(row=1, column=0, sticky="w")
+        self.ent_user = ttk.Entry(frm, textvariable=self.var_user, width=30)
+        self.ent_user.grid(row=1, column=1, sticky="ew", **pad)
+        ttk.Label(frm, text="密码:").grid(row=1, column=2, sticky="w")
+        self.ent_password = ttk.Entry(frm, textvariable=self.var_password, width=20, show="*")
+        self.ent_password.grid(row=1, column=3, sticky="w", **pad)
+        ttk.Checkbutton(frm, text="显示密码", variable=self.var_show_pwd,
+                        command=self._toggle_password).grid(row=1, column=4, sticky="w", padx=(4, 0))
+
+        # 在任意 SSH 输入框按回车即触发“连接测试” (登录表单的常见习惯)
+        for _ent in (self.ent_host, self.ent_port, self.ent_user, self.ent_password):
+            _ent.bind("<Return>", lambda _e: self.on_test_connect())
 
         btn_frm = ttk.Frame(frm)
         btn_frm.grid(row=2, column=0, columnspan=4, sticky="w", pady=(8, 0))
@@ -286,6 +304,14 @@ class DeployApp(tk.Tk):
         self.txt_targets.grid(row=0, column=0, sticky="nsew")
         sb.grid(row=0, column=1, sticky="ns")
 
+        # 输入时逐行校验地址格式, 即时反馈 (不再等到点“开始部署”才报错)
+        self.var_targets_hint = tk.StringVar(value="")
+        self.lbl_targets_hint = ttk.Label(frm3, textvariable=self.var_targets_hint, foreground="#777")
+        self.lbl_targets_hint.grid(row=1, column=0, columnspan=2, sticky="w")
+        self.txt_targets.bind("<KeyRelease>", lambda _e: self._update_targets_hint())
+        self.txt_targets.bind("<FocusOut>", lambda _e: self._update_targets_hint())
+        self._update_targets_hint()
+
         # Existing deployments on the server
         frm_dep = ttk.LabelFrame(main, text="服务器上已部署的面板服务 (连接后自动探测)", padding=8)
         frm_dep.grid(row=3, column=0, sticky="ew", pady=(8, 0))
@@ -317,6 +343,7 @@ class DeployApp(tk.Tk):
         self.btn_uninstall = ttk.Button(frm4, text="\u5378\u8f7d", command=self.on_uninstall)
         self.btn_uninstall.pack(side="left", padx=(6, 0))
         ttk.Button(frm4, text="\u6e05\u7a7a\u65e5\u5fd7", command=self.on_clear_log).pack(side="left", padx=(6, 0))
+        ttk.Button(frm4, text="导出日志", command=self.on_export_log).pack(side="left", padx=(6, 0))
 
         # Log area
         frm5 = ttk.LabelFrame(main, text="日志", padding=4)
@@ -396,8 +423,9 @@ class DeployApp(tk.Tk):
     # ---- Log / status helpers (thread-safe) -------------------------------
 
     def log(self, msg, level="info"):
-        prefix = {"info": "[\u4fe1\u606f]", "ok": "[\u6210\u529f]", "error": "[\u9519\u8bef]", "warn": "[\u8b66\u544a]"}
-        text = f"{prefix.get(level, '[?]')} {msg}"
+        prefix = {"info": "[信息]", "ok": "[成功]", "error": "[错误]", "warn": "[警告]"}
+        ts = time.strftime("%H:%M:%S")
+        text = f"[{ts}] {prefix.get(level, '[?]')} {msg}"
         self.after(0, self._append_log, text)
 
     def _append_log(self, text):
@@ -675,6 +703,7 @@ class DeployApp(tk.Tk):
                 self._detect_and_refresh()
             else:
                 self.log("远程未检测到 docker", "warn")
+            self._save_config()
             self.set_status(f"已连接 {self.var_user.get()}@{self.var_host.get()}")
         except Exception as e:
             self.log(f"连接失败: {e}", "error")
@@ -697,6 +726,27 @@ class DeployApp(tk.Tk):
         self.var_status.set("已断开")
         self.log("已断开连接", "info")
         self._refresh_dep_tree([])
+
+    def _toggle_password(self):
+        self.ent_password.config(show="" if self.var_show_pwd.get() else "*")
+
+    def on_export_log(self):
+        """将日志区全部内容另存为文件, 便于排障与归档。"""
+        default_name = "ucm_obs_" + time.strftime("%Y%m%d_%H%M%S") + ".log"
+        path = filedialog.asksaveasfilename(
+            title="导出日志", initialfile=default_name,
+            defaultextension=".log",
+            filetypes=[("日志文件", "*.log"), ("文本文件", "*.txt"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            content = self.txt_log.get("1.0", "end")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+            self.log(f"日志已导出: {path}", "ok")
+        except Exception as e:
+            self.log(f"导出日志失败: {e}", "error")
 
     def on_clear_log(self):
         self.txt_log.config(state="normal")
@@ -1155,6 +1205,7 @@ class DeployApp(tk.Tk):
             self.log("", "ok")
             self.log("==============================================", "ok")
             self.log("部署成功!", "ok")
+            self._save_config()
             self.log(f"Grafana 访问地址: {url}", "ok")
             self.log("默认账号密码: admin / admin", "info")
             self.log(f"Prometheus: http://{host}:{prometheus_port}", "ok")
@@ -1178,6 +1229,61 @@ class DeployApp(tk.Tk):
         if "grafana" in svcs:
             m["grafana"] = self.var_img_graf.get().strip()
         return m
+
+    # ---- Local config persistence (密码永不保存) --------------------------
+
+    def _load_saved_config(self):
+        """启动时加载上次使用的配置 (密码除外), 覆盖 compose 模板默认值。"""
+        try:
+            with open(CONFIG_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return
+        try:
+            if data.get("host"):
+                self.var_host.set(str(data["host"]))
+            if data.get("port"):
+                self.var_port.set(str(data["port"]))
+            if data.get("user"):
+                self.var_user.set(str(data["user"]))
+            if data.get("img_prom"):
+                self.var_img_prom.set(str(data["img_prom"]))
+            if data.get("img_graf"):
+                self.var_img_graf.set(str(data["img_graf"]))
+            if data.get("port_prom"):
+                self.var_port_prom.set(str(data["port_prom"]))
+            if data.get("port_graf"):
+                self.var_port_graf.set(str(data["port_graf"]))
+            if data.get("remote_dir"):
+                self.var_remote_dir.set(str(data["remote_dir"]))
+            if data.get("targets"):
+                self.txt_targets.delete("1.0", "end")
+                self.txt_targets.insert("1.0", str(data["targets"]))
+            self._update_targets_hint()
+            self.log("已加载本地保存的配置 (密码除外)", "info")
+        except Exception as e:
+            self.log(f"读取本地配置失败: {e}", "warn")
+
+    def _save_config(self):
+        """连接/部署成功后持久化当前配置 (密码永不写入)。"""
+        data = {
+            "host": self.var_host.get().strip(),
+            "port": self.var_port.get().strip(),
+            "user": self.var_user.get().strip(),
+            "img_prom": self.var_img_prom.get().strip(),
+            "img_graf": self.var_img_graf.get().strip(),
+            "port_prom": self.var_port_prom.get().strip(),
+            "port_graf": self.var_port_graf.get().strip(),
+            "remote_dir": self.var_remote_dir.get().strip(),
+            "targets": self.txt_targets.get("1.0", "end").strip(),
+        }
+        try:
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            self.log("配置已保存到本地 (密码除外)", "info")
+        except Exception as e:
+            self.log(f"保存配置失败: {e}", "warn")
 
     def _ensure_compose_cmd(self):
         code, _, _ = self.remote.run("docker compose version", timeout=30)
@@ -1259,6 +1365,41 @@ class DeployApp(tk.Tk):
         self.log(f"导入后未发现所需镜像 {required_image}", "error")
         return False
 
+    _TARGET_RE = re.compile(r"^(\[[0-9a-fA-F:]+\]|[\w.-]+):(\d+)$")
+
+    @classmethod
+    def _validate_target_line(cls, s):
+        """校验单行 target (支持 host:port 与 [IPv6]:port), 返回规范化地址或抛 ValueError。"""
+        s = s.strip()
+        s = re.sub(r"^https?://", "", s)
+        s = s.split("/")[0].strip()
+        if not cls._TARGET_RE.match(s):
+            raise ValueError(f"格式不正确 (应为 host:port 或 [IPv6]:port)")
+        return s
+
+    def _update_targets_hint(self):
+        """逐行校验 vLLM 地址输入, 在输入框下方即时显示结果。"""
+        raw = self.txt_targets.get("1.0", "end")
+        errors = []
+        count = 0
+        for i, line in enumerate(raw.splitlines(), start=1):
+            if not line.strip():
+                continue
+            count += 1
+            try:
+                self._validate_target_line(line)
+            except ValueError as e:
+                errors.append(f"第{i}行 {e}")
+        if errors:
+            self.var_targets_hint.set("✗ " + "; ".join(errors))
+            self.lbl_targets_hint.config(foreground="#c62828")
+        elif count:
+            self.var_targets_hint.set(f"✓ {count} 个地址格式正确")
+            self.lbl_targets_hint.config(foreground="#2e7d32")
+        else:
+            self.var_targets_hint.set("每行一个 vLLM 地址, 格式 host:port (示例: 10.0.0.1:8000)")
+            self.lbl_targets_hint.config(foreground="#777")
+
     def _parse_targets(self):
         raw = self.txt_targets.get("1.0", "end").strip()
         if not raw:
@@ -1266,16 +1407,12 @@ class DeployApp(tk.Tk):
         lines = raw.splitlines()
         targets = []
         for line in lines:
-            s = line.strip()
-            if not s:
+            if not line.strip():
                 continue
-            s = re.sub(r"^https?://", "", s)
-            s = s.split("/")[0].strip()
-            if not re.match(r"^[\w.-]+:\d+$", s):
-                raise RuntimeError(
-                    f"vLLM \u5730\u5740\u683c\u5f0f\u4e0d\u6b63\u786e: {line}  (\u5e94\u4e3a host:port)"
-                )
-            targets.append(s)
+            try:
+                targets.append(self._validate_target_line(line))
+            except ValueError as e:
+                raise RuntimeError(f"vLLM 地址 {line.strip()}: {e}") from None
         return targets
 
     def _resolve_remote_dir(self, home_dir):
@@ -1371,6 +1508,16 @@ class DeployApp(tk.Tk):
             if not host or not port.isdigit():
                 unreachable.append(t)
                 self.log(f"地址格式异常, 跳过探测: {t}", "warn")
+                continue
+            if host.startswith("["):
+                # bash /dev/tcp 不支持 IPv6 字面量, 直接用 curl 探测
+                cmd = f"curl -s -o /dev/null -m 5 -w '%{{http_code}}' http://{t}/metrics"
+                code, out, _e = self.remote.run(cmd, timeout=30)
+                if code == 0 and out.strip()[:1] in ("2", "3"):
+                    self.log(f"vLLM 目标可达 (HTTP {out.strip()} {t})", "ok")
+                else:
+                    unreachable.append(t)
+                    self.log(f"无法从服务器访问 {t} (vLLM 未启动? 地址/端口错误? 防火墙?)", "warn")
                 continue
             # 去掉 IPv6 字面量的方括号以外的字符交给 bash; host/port 已通过格式校验
             cmd = f"timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port}' 2>/dev/null"
