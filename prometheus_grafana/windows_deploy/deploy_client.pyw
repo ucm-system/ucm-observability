@@ -244,6 +244,8 @@ class DeployApp(tk.Tk):
         self.var_img_graf = tk.StringVar()
         self.var_port_prom = tk.StringVar(value=str(PROMETHEUS_PORT))
         self.var_port_graf = tk.StringVar(value=str(GRAFANA_PORT))
+        # 远端部署目录 (支持 ~ 前缀), 默认 ~/ucm-observability
+        self.var_remote_dir = tk.StringVar(value="~/ucm-observability")
         ttk.Label(frm2, text="Prometheus 镜像:").grid(row=0, column=0, sticky="w")
         ttk.Entry(frm2, textvariable=self.var_img_prom).grid(row=0, column=1, sticky="ew", **pad)
         ttk.Label(frm2, text="端口:").grid(row=0, column=2, sticky="e")
@@ -258,11 +260,18 @@ class DeployApp(tk.Tk):
         ttk.Button(frm2, text="下载地址",
                    command=lambda: self._open_url(IMAGE_DOWNLOAD_URLS["grafana"])
                    ).grid(row=1, column=4, sticky="w")
+        ttk.Label(frm2, text="部署目录:").grid(row=2, column=0, sticky="w")
+        ttk.Entry(frm2, textvariable=self.var_remote_dir).grid(row=2, column=1, sticky="ew", **pad)
+        ttk.Label(
+            frm2,
+            text="远端服务器上的部署目录（支持 ~ 前缀），配置文件与数据目录都在其下。",
+            foreground="#777",
+        ).grid(row=2, column=2, columnspan=3, sticky="w", padx=8)
         ttk.Label(
             frm2,
             text="镜像名称自动读取自 docker-compose.yaml，一般无需修改；仅当服务器上镜像名称不同或需指定版本时才修改。",
             foreground="#777",
-        ).grid(row=2, column=0, columnspan=5, sticky="w", pady=(4, 0))
+        ).grid(row=3, column=0, columnspan=5, sticky="w", pady=(4, 0))
 
         # vLLM targets
         frm3 = ttk.LabelFrame(main, text="vLLM \u670d\u52a1\u5730\u5740 (\u6bcf\u884c\u4e00\u4e2a, \u683c\u5f0f host:port)", padding=8)
@@ -888,18 +897,74 @@ class DeployApp(tk.Tk):
         self.log("==== \u5f00\u59cb\u5378\u8f7d ====")
         code, out, _err = self.remote.run("echo $HOME")
         home_dir = out.strip()
-        remote_dir = home_dir + "/ucm-observability"
+        remote_dir = self._resolve_remote_dir(home_dir)
         self.log(f"\u5378\u8f7d\u76ee\u5f55: {remote_dir}")
         qdir = shlex.quote(remote_dir)
         code, out, err = self.remote.run(f"cd {qdir} && {self.remote.compose_cmd} down", timeout=180)
         merged = merge_output(out, err)
         if merged:
             self.log(merged)
-        if code != 0:
-            self.log("\u8b66\u544a: docker compose down \u8fd4\u56de\u975e\u96f6\u72b6\u6001", "warn")
-        else:
+        if code == 0:
             self.log("\u5378\u8f7d\u5b8c\u6210: \u5bb9\u5668\u5df2\u505c\u6b62\u5e76\u79fb\u9664", "ok")
-            self.notify("\u5378\u8f7d\u5b8c\u6210", "docker compose down \u6267\u884c\u6210\u529f\uff0c\u5bb9\u5668\u5df2\u79fb\u9664")
+            self._ask_remove_data_dir(remote_dir)
+            self.notify("\u5378\u8f7d\u5b8c\u6210", "docker compose down \u6267\u884c\u6210\u529f\uff0c\u5bb9\u5668\u5df2\u79f3\u9664")
+            return
+        # 配置目录下没有部署 (目录不存在/曾部署在其他位置):
+        # 回退为探测服务器上已有的面板服务并统一卸载, 与"卸载选中"入口行为一致
+        self.log("默认目录下未找到部署，探测服务器上已有的面板服务 ...", "warn")
+        deps = self._detect_existing_deployments()
+        if not deps:
+            self.log("未发现可卸载的面板服务", "warn")
+            self.notify("\u5378\u8f7d\u63d0\u793a", "未发现可卸载的面板服务")
+            return
+        removed = 0
+        for d in deps:
+            if d.get("workdir"):
+                wq = shlex.quote(d["workdir"])
+                c2, o2, e2 = self.remote.run(
+                    f"cd {wq} && {self.remote.compose_cmd} down", timeout=300)
+                m2 = merge_output(o2, e2)
+                if m2:
+                    self.log(m2)
+                if c2 == 0:
+                    self.log(f"已卸载 compose 项目: {d['workdir']}", "ok")
+                    removed += 1
+                    continue
+                self.log(f"compose down 失败, 改为直接移除容器 {d['name']} ...", "warn")
+            c3, o3, e3 = self.remote.run(
+                f"docker rm -f {shlex.quote(d['name'])}", timeout=120)
+            m3 = merge_output(o3, e3)
+            if m3:
+                self.log(m3)
+            if c3 == 0:
+                self.log(f"已移除容器 {d['name']}", "ok")
+                removed += 1
+            else:
+                self.log(f"移除容器 {d['name']} 失败", "error")
+        if removed:
+            self.log(f"共卸载 {removed} 个面板服务", "ok")
+            self.notify("\u5378\u8f7d\u5b8c\u6210", f"共停止并移除 {removed} 个面板服务")
+        else:
+            raise RuntimeError("未能卸载任何面板服务")
+
+    def _ask_remove_data_dir(self, remote_dir):
+        """卸载后询问是否同时删除数据目录 (历史指标 / Grafana 配置), 默认保留。"""
+        ok = self.ask_yesno(
+            "\u5220\u9664\u6570\u636e\u76ee\u5f55",
+            f"\u662f\u5426\u540c\u65f6\u5220\u9664\u90e8\u7f72\u76ee\u5f55\u4e0b\u7684\u6570\u636e\u76ee\u5f55\n"
+            f"(Prometheus \u5386\u53f2\u6307\u6807\u3001Grafana \u7528\u6237\u4e0e\u770b\u677f\u4fee\u6539)?\n\n"
+            f"\u76ee\u5f55: {remote_dir}\n"
+            f"\u9009\u62e9\"\u5426\"\u4fdd\u7559\u6570\u636e, \u4e0b\u6b21\u90e8\u7f72\u65f6\u5386\u53f2\u6570\u636e\u4ecd\u53ef\u7ee7\u7eed\u4f7f\u7528\u3002",
+        )
+        if not ok:
+            self.log("已保留数据目录 (prom-data / grafana-data)", "info")
+            return
+        qdir = shlex.quote(remote_dir)
+        code, out, err = self.remote.run(f"rm -rf {qdir}/prom-data {qdir}/grafana-data", timeout=120)
+        if code == 0:
+            self.log("已删除数据目录 (prom-data / grafana-data)", "ok")
+        else:
+            self.log(f"删除数据目录失败: {merge_output(out, err)}", "warn")
 
     def _deploy_worker(self):
         try:
@@ -1031,6 +1096,20 @@ class DeployApp(tk.Tk):
             raise RuntimeError("\u8bf7\u81f3\u5c11\u586b\u5199\u4e00\u4e2a vLLM \u670d\u52a1\u5730\u5740")
         self.log(f"vLLM \u91c7\u96c6\u76ee\u6807: {', '.join(targets)}", "ok")
 
+        # 5.5 从服务器侧探测 vLLM target 可达性, 尽早暴露地址错误/vLLM 未启动等问题
+        unreachable = self._check_targets_reachable(targets)
+        if unreachable:
+            ok = self.ask_yesno(
+                "vLLM \u76ee\u6807\u4e0d\u53ef\u8fbe",
+                f"\u4ee5\u4e0b vLLM \u5730\u5740\u4ece\u670d\u52a1\u5668\u4e0a\u65e0\u6cd5\u8bbf\u95ee:\n"
+                f"  {', '.join(unreachable)}\n\n"
+                f"\u5e38\u89c1\u539f\u56e0: vLLM \u672a\u542f\u52a8 / \u5730\u5740\u6216\u7aef\u53e3\u586b\u5199\u9519\u8bef / \u9632\u706b\u5899\u62e6\u622a\u3002\n"
+                f"\u82e5 vLLM \u7a0d\u540e\u624d\u542f\u52a8, \u53ef\u9009\u62e9\u7ee7\u7eed\u90e8\u7f72\u3002\n\n"
+                f"\u662f\u5426\u4ecd\u7136\u7ee7\u7eed\u90e8\u7f72?",
+            )
+            if not ok:
+                raise RuntimeError("\u7528\u6237\u53d6\u6d88\u90e8\u7f72: vLLM \u76ee\u6807\u4e0d\u53ef\u8fbe")
+
         # 6. Check port availability
         self._check_ports()
 
@@ -1043,7 +1122,7 @@ class DeployApp(tk.Tk):
             # 8. Upload
             code, out, _err = self.remote.run("echo $HOME")
             home_dir = out.strip()
-            remote_dir = home_dir + "/ucm-observability"
+            remote_dir = self._resolve_remote_dir(home_dir)
             self.log(f"\u4e0a\u4f20\u6587\u4ef6\u5230 {remote_dir} ...")
             self.remote.upload_dir(staging, remote_dir, log=self.log)
             self.log("\u6587\u4ef6\u4e0a\u4f20\u5b8c\u6210", "ok")
@@ -1130,7 +1209,7 @@ class DeployApp(tk.Tk):
         code, out, _e = self.remote.run("echo $HOME")
         home_dir = out.strip()
         fname = os.path.basename(tar_path).replace('"', "").replace("'", "")
-        remote_path = f"{home_dir}/ucm-observability/images/{fname}"
+        remote_path = f"{self._resolve_remote_dir(home_dir)}/images/{fname}"
         size_mb = os.path.getsize(tar_path) / (1024 * 1024)
         self.log(f"上传镜像包 {fname} ({size_mb:.1f} MB) 到服务器，文件较大时请耐心等待 ...", "info")
         self.remote.upload_file(tar_path, remote_path, log=self.log)
@@ -1198,6 +1277,15 @@ class DeployApp(tk.Tk):
                 )
             targets.append(s)
         return targets
+
+    def _resolve_remote_dir(self, home_dir):
+        """解析远端部署目录: 支持 ~ 前缀与相对路径, 返回绝对路径 (不带尾部斜杠)。"""
+        d = (self.var_remote_dir.get() or "").strip() or "~/ucm-observability"
+        if d.startswith("~"):
+            d = home_dir.rstrip("/") + d[1:]
+        elif not d.startswith("/"):
+            d = home_dir.rstrip("/") + "/" + d
+        return d.rstrip("/")
 
     def _collect_host_ports(self):
         ports = []
@@ -1271,14 +1359,47 @@ class DeployApp(tk.Tk):
         else:
             self.log(f"\u7aef\u53e3 {', '.join(map(str, busy))} \u5df2\u7531\u5f53\u524d\u5bb9\u5668\u4f7f\u7528, \u53ef\u7ee7\u7eed", "info")
 
+    def _check_targets_reachable(self, targets):
+        """从服务器侧探测每个 vLLM target 是否可达, 返回不可达列表。
+
+        优先用 bash 内置 /dev/tcp 做 TCP 探测 (不依赖服务器安装 curl),
+        失败时再用 curl 做 HTTP 探测兜底。不可达只警告, 由调用方决定是否中止。
+        """
+        unreachable = []
+        for t in targets:
+            host, _, port = t.rpartition(":")
+            if not host or not port.isdigit():
+                unreachable.append(t)
+                self.log(f"地址格式异常, 跳过探测: {t}", "warn")
+                continue
+            # 去掉 IPv6 字面量的方括号以外的字符交给 bash; host/port 已通过格式校验
+            cmd = f"timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port}' 2>/dev/null"
+            code, _out, _err = self.remote.run(cmd, timeout=30)
+            if code == 0:
+                self.log(f"vLLM 目标可达 (TCP {t})", "ok")
+                continue
+            cmd2 = f"curl -s -o /dev/null -m 5 -w '%{{http_code}}' http://{t}/metrics"
+            code2, out2, _e2 = self.remote.run(cmd2, timeout=30)
+            if code2 == 0 and out2.strip()[:1] in ("2", "3"):
+                self.log(f"vLLM 目标可达 (HTTP {out2.strip()} {t})", "ok")
+            else:
+                unreachable.append(t)
+                self.log(f"无法从服务器访问 {t} (vLLM 未启动? 地址/端口错误? 防火墙?)", "warn")
+        return unreachable
+
     def _stage_files(self, staging, image_map, targets):
         os.makedirs(os.path.join(staging, "dashboards"), exist_ok=True)
 
         # prometheus.yml: one job per vLLM target (job_name: vllm, vllm-2, ...)
         with open(PROMETHEUS_YML, encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
-        data.pop("scrape_configs", None)
-        scrape_configs = []
+        # 只重建 vllm 系列的 job, 保留模板中手工添加的其他 scrape_configs
+        # (如 prometheus 自监控、node-exporter 等), 避免被静默丢弃
+        existing = []
+        for cfg in (data.get("scrape_configs") or []):
+            if not str((cfg or {}).get("job_name", "")).startswith("vllm"):
+                existing.append(cfg)
+        scrape_configs = existing
         for i, target in enumerate(targets, start=1):
             job_name = "vllm" if i == 1 else f"vllm-{i}"
             scrape_configs.append({
