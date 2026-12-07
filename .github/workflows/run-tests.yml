@@ -1,0 +1,58 @@
+name: Tests
+
+# 每次提交运行 DT 测试; 手动触发可选 Python 版本
+on:
+  push:
+    branches: [main, "feat/**", "fix/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      python-version:
+        description: 'Python 版本'
+        required: false
+        default: '3.11'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: pytest (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python: ["3.11"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install xvfb (Linux, tkinter 显示服务)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --disable-pip-version-check --upgrade pip
+          pip install -r prometheus_grafana/windows_deploy/requirements.txt pytest
+
+      - name: Run tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python -m pytest tests/ -q
+
+      - name: Run tests (Linux, xvfb)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python -m pytest tests/ -q
+
+      - name: Smoke import entry module
+        shell: pwsh
+        run: python -c "import sys, os; sys.path.insert(0, os.path.join('prometheus_grafana', 'windows_deploy')); import ucmobs, ucmobs.ui.app, ucmobs.core.deploy; print('import ok')"
