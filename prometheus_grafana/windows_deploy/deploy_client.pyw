@@ -804,7 +804,7 @@ class DeployApp(tk.Tk):
         )
         if not path:
             return
-        ok, detail, tags = self._inspect_image_tar(path)
+        ok, detail, tags, _image_id = self._inspect_image_tar(path)
         if not ok:
             self._offline_tar[svc] = None
             self._set_offline_tar_label(svc, "无效镜像包 (原因见日志)", bad=True)
@@ -1167,11 +1167,16 @@ class DeployApp(tk.Tk):
             code, out, err = self.remote.run(cmd)
             if code == 0 and out.strip():
                 self.log(f"镜像存在: {image}  (服务: {svc})", "ok")
-                if self._offline_tar.get(svc):
-                    self.log(
-                        f"服务器已有镜像, 未使用预选镜像包: {os.path.basename(self._offline_tar[svc])}",
-                        "info",
-                    )
+                # 用户在服务器已有镜像时仍预选了包: 比较镜像内容 (image ID),
+                # 一致 -> 不传包, 直接使用服务器上的镜像; 不一致 -> 导入预选包
+                pkg = self._offline_tar.get(svc)
+                if pkg and not os.path.isfile(pkg):
+                    self.log(f"预选镜像包已不存在, 忽略: {pkg}", "warn")
+                    pkg = None
+                if pkg:
+                    ok, detail = self._sync_preselected_package(svc, self._normalize_image(image), pkg)
+                    if not ok:
+                        raise RuntimeError(f"服务 [{svc}] 预选镜像包导入失败: {detail}")
             else:
                 self.log(f"镜像不存在: {image}  (服务: {svc})", "warn")
                 if code != 0 and err.strip():
@@ -1427,15 +1432,19 @@ class DeployApp(tk.Tk):
 
     @staticmethod
     def _inspect_image_tar(path):
-        """校验本地镜像包并读取其包含的镜像名。
+        """校验本地镜像包并读取包内镜像信息。
 
-        返回 (ok, detail, tags): ok=False 时 detail 为可直接展示给用户的具体原因。
+        返回 (ok, detail, tags, image_id):
+        - ok=False 时 detail 为可直接展示给用户的具体原因;
+        - tags 为包内 RepoTags 列表;
+        - image_id 为包内镜像的 config 摘要 (与 docker inspect .Id 同源),
+          可与服务器上的镜像 ID 比较内容是否一致; 无法读取时为 None。
         在上传前执行, 坏包立刻被发现, 避免白传几百 MB 才报错。
         """
         try:
             import tarfile
         except ImportError:
-            return False, "当前 Python 环境缺少 tarfile 模块, 无法校验镜像包", []
+            return False, "当前 Python 环境缺少 tarfile 模块, 无法校验镜像包", [], None
         try:
             with tarfile.open(path, "r:*") as tf:
                 names = tf.getnames()
@@ -1445,22 +1454,60 @@ class DeployApp(tk.Tk):
                     return False, (
                         f"不是 docker save 导出的镜像包: 未找到 manifest.json "
                         f"(包内条目: {top} 共 {len(names)} 项)"
-                    ), []
+                    ), [], None
                 raw = tf.extractfile(member).read()
         except tarfile.ReadError as e:
-            return False, f"文件不是有效的 tar / tar.gz / tgz 归档: {e}", []
+            return False, f"文件不是有效的 tar / tar.gz / tgz 归档: {e}", [], None
         except (OSError, EOFError) as e:
-            return False, f"读取镜像包文件失败: {e}", []
+            return False, f"读取镜像包文件失败: {e}", [], None
         try:
             manifest = json.loads(raw.decode("utf-8", "replace"))
             tags = []
-            for item in manifest:
-                tags.extend(t for t in ((item or {}).get("RepoTags") or []) if t and t != "<none>:<none>")
+            image_id = None
+            for idx, item in enumerate(manifest):
+                item = item or {}
+                tags.extend(t for t in (item.get("RepoTags") or []) if t and t != "<none>:<none>")
+                if idx == 0:
+                    cfg = str(item.get("Config") or "")
+                    if cfg:
+                        base = cfg[:-5] if cfg.endswith(".json") else cfg
+                        image_id = "sha256:" + base.lower()
         except (ValueError, TypeError, AttributeError) as e:
-            return False, f"manifest.json 内容异常, 不是有效的镜像清单: {e}", []
+            return False, f"manifest.json 内容异常, 不是有效的镜像清单: {e}", [], None
         if not tags:
-            return False, "镜像包内没有带名称的镜像 (RepoTags 为空, 请用 docker save <镜像名:tag> 重新导出)", []
-        return True, "", tags
+            return False, "镜像包内没有带名称的镜像 (RepoTags 为空, 请用 docker save <镜像名:tag> 重新导出)", [], None
+        return True, "", tags, image_id
+
+    def _sync_preselected_package(self, svc, required, pkg_path):
+        """服务器已有 required 镜像且用户预选了镜像包时的同步策略。
+
+        比较包内镜像与服务器镜像的 image ID (config 摘要):
+        - 一致 -> 不上传, 直接使用服务器上的镜像 (省去几百 MB 传输);
+        - 不一致 / 无法比较 -> 导入预选包 (docker load 会把该 tag 更新为包内内容)。
+        返回 (ok, detail)。
+        """
+        ok, detail, tags, pkg_id = self._inspect_image_tar(pkg_path)
+        if not ok:
+            self.log(f"预选镜像包校验失败 [{svc}]: {detail}", "warn")
+            return False, f"镜像包校验失败: {detail}"
+        if pkg_id is None:
+            self.log("无法读取预选镜像包的 image ID, 按不一致处理, 导入预选包", "warn")
+        code, out, err = self.remote.run(
+            "docker inspect --format '{{.Id}}' " + shlex.quote(required), timeout=60)
+        server_id = out.strip().lower() if code == 0 else ""
+        if pkg_id and server_id and pkg_id == server_id:
+            self.log(
+                f"预选镜像包与服务器镜像内容一致 (image ID {server_id[:19]}...), "
+                f"不上传, 直接使用服务器上的镜像", "ok",
+            )
+            return True, "consistent"
+        if server_id:
+            self.log(
+                f"服务器镜像与预选镜像包不一致 "
+                f"(服务器 {server_id[:19]}... / 包 {str(pkg_id)[:19] if pkg_id else '未知'}...), "
+                f"导入预选包 ...", "warn",
+            )
+        return self._load_image_from_tar(svc, required, tar_path=pkg_path)
 
     def _load_image_from_tar(self, svc, required_image, tar_path=None):
         """上传镜像包到服务器并 docker load 导入, 确保存在 required_image。
@@ -1482,7 +1529,7 @@ class DeployApp(tk.Tk):
 
         if not os.path.isfile(tar_path):
             return False, f"镜像包文件不存在或已被移动: {tar_path}"
-        ok, detail, tags = self._inspect_image_tar(tar_path)
+        ok, detail, tags, _pkg_id = self._inspect_image_tar(tar_path)
         if not ok:
             self.log(f"镜像包校验失败 [{svc}]: {detail}", "error")
             return False, f"镜像包校验失败: {detail}"
