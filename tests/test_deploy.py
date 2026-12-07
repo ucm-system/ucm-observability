@@ -1,0 +1,562 @@
+# -*- coding: utf-8 -*-
+"""DT 测试: ucmobs.core.deploy (流水线步骤/事件/暂存产物/失败路径/卸载)."""
+
+import json
+import os
+
+import pytest
+import yaml
+
+from ucmobs.core.deploy import (DeployConfig, DeployEvents, DeployPipeline,
+                                Interaction, UninstallFlow, parse_targets)
+from ucmobs.core.docker import DockerOps
+from ucmobs.core.remote import RemoteHost
+
+from fakes import FakeExec, FakeSSHClient, FakeSFTP
+
+PS_OK = (
+    "NAME                 IMAGE                    STATUS\n"
+    "prometheus_server    prom/prometheus:latest   Up 12 seconds\n"
+    "grafana_server       grafana/grafana:latest   Up 11 seconds (healthy)\n"
+)
+
+VALID_CUSTOM = {
+    "title": "自定义面板A",
+    "uid": "custom-a",
+    "panels": [{"id": 1, "type": "timeseries", "title": "qps"}],
+}
+
+
+class EventRecorder(DeployEvents):
+    def __init__(self):
+        self.starts = []
+        self.ends = []
+        self.progress = []
+        self.logs = []
+
+    def on_step_start(self, step):
+        self.starts.append(step.key)
+
+    def on_step_end(self, step, status, message):
+        self.ends.append((step.key, status, message))
+
+    def on_progress(self, step, message):
+        self.progress.append((step.key, message))
+
+    def on_log(self, message, level="info"):
+        self.logs.append((message, level))
+
+    def status_of(self, key):
+        for step_key, status, _m in self.ends:
+            if step_key == key:
+                return status
+        return None
+
+    def step_message(self, key):
+        for step_key, _s, message in self.ends:
+            if step_key == key:
+                return message
+        return None
+
+
+class ScriptedInteraction(Interaction):
+    def __init__(self, confirms=None, choices=None, tars=None):
+        self.confirms = list(confirms or [])
+        self.choices = list(choices or [])
+        self.tars = list(tars or [])
+        self.asked_choices = []
+        self.asked_confirms = []
+
+    def confirm(self, title, message):
+        self.asked_confirms.append((title, message))
+        return self.confirms.pop(0) if self.confirms else True
+
+    def choose_image_source(self, svc, image, reason):
+        self.asked_choices.append((svc, image, reason))
+        return self.choices.pop(0) if self.choices else "abort"
+
+    def pick_tar_file(self, svc):
+        return self.tars.pop(0) if self.tars else None
+
+
+def base_handlers(images_output="prom/prometheus:latest\n"):
+    """happy path 所需的命令应答."""
+    return {
+        "docker --version": FakeExec(out="Docker version 27.0.3\n"),
+        "docker compose version": FakeExec(out="Docker Compose version v2.29\n"),
+        "echo $HOME": FakeExec(out="/root\n"),
+        "ss -ltn": FakeExec(out=""),
+        "docker images": FakeExec(out=images_output),
+        "up -d": FakeExec(out="[+] Running 3/3\n", code=0),
+        "docker compose ps": FakeExec(out=PS_OK),
+        "command -v curl": FakeExec(out="yes\n"),
+        "curl": FakeExec(out="200"),
+    }
+
+
+def build_pipeline(handlers=None, execs=None, sftp=None, config=None,
+                   interaction=None, events=None, cancel=None):
+    client = FakeSSHClient(execs=execs, sftp=sftp, handlers=handlers)
+    host = RemoteHost(client_factory=lambda *args: client)
+    docker = DockerOps(host)
+    cfg = config or DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"])
+    pipeline = DeployPipeline(
+        host, docker, cfg,
+        interaction or ScriptedInteraction(),
+        events or EventRecorder(),
+        cancel=cancel,
+    )
+    return pipeline, host, client, (docker)
+
+
+def write_custom_dashboard(tmp_path, name="custom.json", payload=None):
+    path = tmp_path / name
+    path.write_text(json.dumps(payload or VALID_CUSTOM, ensure_ascii=False),
+                    encoding="utf-8")
+    return str(path)
+
+
+def write_image_tar(tmp_path, name="prom.tar"):
+    path = tmp_path / name
+    path.write_bytes(b"\0" * 4096)
+    return str(path)
+
+
+# ------------------------------------------------------------ parse_targets
+
+
+def test_parse_targets_basic_and_scheme():
+    assert parse_targets("10.0.0.5:8000") == ["10.0.0.5:8000"]
+    assert parse_targets("http://10.0.0.5:8000/metrics\n10.0.0.6:8001\n\n") == [
+        "10.0.0.5:8000", "10.0.0.6:8001"
+    ]
+
+
+def test_parse_targets_ipv6():
+    assert parse_targets("[::1]:8000") == ["[::1]:8000"]
+
+
+def test_parse_targets_invalid():
+    with pytest.raises(ValueError, match="格式不正确"):
+        parse_targets("just-a-host")
+    with pytest.raises(ValueError, match="格式不正确"):
+        parse_targets("host:notaport")
+
+
+# ------------------------------------------------------------ happy path
+
+
+def test_pipeline_happy_path_all_steps_and_events():
+    events = EventRecorder()
+    sftp = FakeSFTP()
+    pipeline, host, client, _ = build_pipeline(
+        handlers=base_handlers(), sftp=sftp, events=events,
+    )
+    result = pipeline.run()
+
+    assert result.ok, result.message
+    assert result.cancelled is False
+    assert result.grafana_url == "http://10.0.0.5:3000"
+    assert result.prometheus_url == "http://10.0.0.5:9090"
+    assert result.remote_dir == "/root/ucm-observability"
+
+    # 步骤顺序与状态
+    assert events.starts == [key for key, _t in DeployPipeline.STEPS]
+    for key, _title in DeployPipeline.STEPS:
+        assert events.status_of(key) == "ok", key
+    assert "部署成功" in result.message
+
+    # 上传了完整部署文件
+    remote_files = sorted(sftp.files)
+    assert remote_files == [
+        "/root/ucm-observability/dashboards/grafana_connector.json",
+        "/root/ucm-observability/dashboards/grafana_numeric_summary.json",
+        "/root/ucm-observability/dashboards/grafana_request_status.json",
+        "/root/ucm-observability/dashboards/grafana_store.json",
+        "/root/ucm-observability/dashboards/grafana_vllm.json",
+        "/root/ucm-observability/docker-compose.yaml",
+        "/root/ucm-observability/grafana-dashboard-provider.yml",
+        "/root/ucm-observability/grafana-datasource.yml",
+        "/root/ucm-observability/prometheus.yml",
+    ]
+
+    # 日志包含步骤头与最终汇总
+    assert any("==== 步骤 1/8: 连接执行机 ====" in m for m, _l in events.logs)
+    assert any("部署成功!" in m and lvl == "ok" for m, lvl in events.logs)
+    assert any("Grafana 面板" in m for m, _l in events.logs)
+
+
+def test_pipeline_staged_prometheus_targets_and_compose(tmp_path):
+    sftp = FakeSFTP()
+    cfg = DeployConfig(
+        host="10.0.0.5",
+        prometheus_image="prom/prometheus:v2.53.0",
+        grafana_image="grafana/grafana",
+        prometheus_port=19090,
+        grafana_port=13000,
+        vllm_targets=["10.0.1.9:8000", "10.0.1.10:8000"],
+        deploy_dir="~/obs",
+    )
+    pipeline, _, _, _ = build_pipeline(handlers=base_handlers(), sftp=sftp,
+                                       config=cfg)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert result.remote_dir == "/root/obs"
+
+    staged_prom = yaml.safe_load(sftp.files["/root/obs/prometheus.yml"].decode("utf-8"))
+    jobs = staged_prom["scrape_configs"]
+    assert [j["job_name"] for j in jobs] == ["vllm", "vllm-2"]
+    assert jobs[0]["static_configs"][0]["targets"] == ["10.0.1.9:8000"]
+    assert jobs[1]["static_configs"][0]["targets"] == ["10.0.1.10:8000"]
+    assert staged_prom["global"]["scrape_interval"] == "5s"
+
+    compose = yaml.safe_load(sftp.files["/root/obs/docker-compose.yaml"].decode("utf-8"))
+    services = compose["services"]
+    assert services["prometheus"]["image"] == "prom/prometheus:v2.53.0"
+    assert services["prometheus"]["ports"] == ["19090:9090"]
+    assert services["grafana"]["image"] == "grafana/grafana:latest"
+    assert services["grafana"]["ports"] == ["13000:3000"]
+    for svc, data_dir in (("prometheus", "prom-data"), ("grafana", "grafana-data")):
+        volumes = services[svc]["volumes"]
+        assert "${PWD}/%s:" % data_dir in " ".join(volumes)
+        assert services[svc]["restart"] == "unless-stopped"
+
+
+def test_pipeline_custom_dashboards_uploaded(tmp_path):
+    custom = write_custom_dashboard(tmp_path)
+    sftp = FakeSFTP()
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       custom_dashboards=[custom])
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=base_handlers(), sftp=sftp,
+                                       config=cfg, events=events)
+    result = pipeline.run()
+    assert result.ok, result.message
+
+    custom_remote = "/root/ucm-observability/dashboards/custom.json"
+    assert custom_remote in sftp.files
+    payload = json.loads(sftp.files[custom_remote].decode("utf-8"))
+    assert payload["title"] == "自定义面板A"
+    assert any("待导入面板 6 个" in m for m, _l in events.logs)
+
+
+# ------------------------------------------------------------ 校验失败
+
+
+def test_pipeline_validation_failure_returns_result_without_steps():
+    events = EventRecorder()
+    cfg = DeployConfig(host="", vllm_targets=["10.0.1.9:8000"])
+    pipeline, _, _, _ = build_pipeline(handlers=base_handlers(), config=cfg,
+                                       events=events)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "执行机地址" in result.message
+    assert events.starts == []
+
+
+def test_pipeline_validation_missing_targets():
+    cfg = DeployConfig(host="h", vllm_targets=[])
+    pipeline, _, _, _ = build_pipeline(handlers=base_handlers(), config=cfg)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "vLLM" in result.message
+
+
+# ------------------------------------------------------------ 失败路径
+
+
+def test_pipeline_ssh_failure_aborts_with_skipped_steps():
+    def failing_factory(host, port, username, password, timeout):
+        raise RuntimeError("auth failed")
+
+    host = RemoteHost(client_factory=failing_factory)
+    docker = DockerOps(host)
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"])
+    events = EventRecorder()
+    pipeline = DeployPipeline(host, docker, cfg, ScriptedInteraction(), events)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "SSH 连接失败" in result.message
+    assert events.status_of("connect") == "error"
+    for key, _title in DeployPipeline.STEPS[1:]:
+        assert events.status_of(key) == "skip", key
+
+
+def test_pipeline_docker_missing_fails_env_step():
+    handlers = base_handlers()
+    handlers["docker --version"] = FakeExec(code=127, err="command not found")
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, events=events)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "docker" in result.message
+    assert events.status_of("connect") == "ok"
+    assert events.status_of("env") == "error"
+    assert events.status_of("images") == "skip"
+
+
+def test_pipeline_port_conflict_user_declines():
+    handlers = base_handlers()
+    handlers["ss -ltn"] = FakeExec(out="LISTEN 0 128 0.0.0.0:9090 0.0.0.0:*\n")
+    handlers["docker ps"] = FakeExec(out="")
+    interaction = ScriptedInteraction(confirms=[False])
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, interaction=interaction,
+                                       events=events)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "端口被占用" in result.message
+    assert interaction.asked_confirms[0][0] == "端口被占用"
+    assert events.status_of("env") == "error"
+
+
+def test_pipeline_port_conflict_user_accepts_continues():
+    handlers = base_handlers()
+    handlers["ss -ltn"] = FakeExec(out="LISTEN 0 128 0.0.0.0:9090 0.0.0.0:*\n")
+    handlers["docker ps"] = FakeExec(out="0.0.0.0:9090->9090/tcp\n")  # 自己容器占用
+    # 9090 监听且由 docker 发布 -> 不冲突, 无需确认
+    interaction = ScriptedInteraction()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, interaction=interaction)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert interaction.asked_confirms == []
+
+
+# ------------------------------------------------------------ 镜像获取策略
+
+
+def _image_missing_handlers():
+    handlers = base_handlers(images_output="")
+    handlers["docker pull"] = FakeExec(out="Error: pull failed\n", code=1)
+    return handlers
+
+
+def test_pipeline_pull_fails_then_user_provides_tar(tmp_path):
+    handlers = _image_missing_handlers()
+    prom_tar = write_image_tar(tmp_path, "prom.tar")
+    graf_tar = write_image_tar(tmp_path, "graf.tar")
+    # 用 tar 文件名区分两条 load 应答
+    handlers["images/prom.tar"] = FakeExec(out="Loaded image: prom/prometheus:latest\n")
+    handlers["images/graf.tar"] = FakeExec(out="Loaded image: grafana/grafana:latest\n")
+    sftp = FakeSFTP()
+    interaction = ScriptedInteraction(choices=["tar", "tar"],
+                                      tars=[prom_tar, graf_tar])
+    events = EventRecorder()
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"])
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, sftp=sftp,
+                                       interaction=interaction, events=events,
+                                       config=cfg)
+    result = pipeline.run()
+    assert result.ok, result.message
+    # 两个服务都经历了: pull 失败 -> 询问 -> 提供离线包
+    assert [c[0] for c in interaction.asked_choices] == ["prometheus", "grafana"]
+    # 镜像包被上传
+    assert any(remote.endswith("/images/prom.tar") for remote in sftp.files)
+    assert any(remote.endswith("/images/graf.tar") for remote in sftp.files)
+    # compose 使用了 load 后的镜像
+    compose = yaml.safe_load(sftp.files["/root/ucm-observability/docker-compose.yaml"].decode("utf-8"))
+    assert compose["services"]["prometheus"]["image"] == "prom/prometheus:latest"
+    assert compose["services"]["grafana"]["image"] == "grafana/grafana:latest"
+
+
+def test_pipeline_pull_fails_user_aborts(tmp_path):
+    handlers = _image_missing_handlers()
+    interaction = ScriptedInteraction(choices=["abort"])
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, interaction=interaction)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "用户终止" in result.message
+    assert result.message.index("prometheus") > 0
+
+
+def test_pipeline_preselected_offline_tar_used_without_pull(tmp_path):
+    handlers = base_handlers(images_output="")  # 镜像不存在
+    handlers.pop("docker pull", None)
+    handlers.pop("docker images", None)
+    handlers["images/grafana.tar"] = FakeExec(out="Loaded image: grafana/grafana:latest\n")
+    graf_tar = write_image_tar(tmp_path, "grafana.tar")
+    execs = [
+        FakeExec(out=""),                            # prometheus exists check -> missing
+        FakeExec(out="Status: Downloaded", code=0),  # docker pull prometheus
+        FakeExec(out="prom/prometheus:latest"),      # after pull -> exists
+        FakeExec(out=""),                            # grafana exists check -> missing
+    ]
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       offline_tars={"grafana": graf_tar})
+    interaction = ScriptedInteraction()
+    pipeline, _, client, _ = build_pipeline(handlers=handlers, execs=execs,
+                                            config=cfg, interaction=interaction)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert interaction.asked_choices == []  # 无交互, 全自动
+    assert any("docker pull" in cmd for cmd in client.commands)
+    assert any("docker load" in cmd for cmd in client.commands)
+
+
+def test_pipeline_pull_success_when_missing(tmp_path):
+    handlers = base_handlers(images_output="")  # 不存在
+    handlers["docker pull"] = FakeExec(out="Status: Downloaded\n", code=0)
+    # pull 成功后再查 image_exists -> handlers 依旧返回空 -> 会被判定失败!
+    # 因此用队列: 第一次查询(存在性) 空, pull 后查询返回存在
+    client = FakeSSHClient(handlers={k: v for k, v in handlers.items() if k != "docker images"})
+    client.execs = [
+        FakeExec(out=""),                       # prometheus 存在性
+        FakeExec(out="prom/prometheus:latest"),  # pull 后确认
+        FakeExec(out=""),                        # grafana 存在性
+        FakeExec(out="grafana/grafana:latest"),  # pull 后确认
+    ]
+    host = RemoteHost(client_factory=lambda *a: client)
+    host.connect("10.0.0.5", 22, "root", "pw")
+    docker = DockerOps(host)
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"])
+    pipeline = DeployPipeline(host, docker, cfg, ScriptedInteraction(), EventRecorder())
+    result = pipeline.run()
+    assert result.ok, result.message
+
+
+# ------------------------------------------------------------ 启动/健康失败
+
+
+def test_pipeline_compose_up_failure_attaches_logs():
+    handlers = base_handlers()
+    handlers["up -d"] = FakeExec(out="Error response from daemon\n", code=1)
+    handlers["logs"] = FakeExec(out="prometheus: exit status 1\n")
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, events=events)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "compose up 失败" in result.message
+    assert events.status_of("start") == "error"
+    assert any("prometheus: exit status 1" in m for m, _l in events.logs)
+
+
+def test_pipeline_containers_not_up_fails_health():
+    handlers = base_handlers()
+    handlers["docker compose ps"] = FakeExec(
+        out="NAME IMAGE STATUS\nprometheus_server prom/prometheus Exited (1)\n")
+    handlers["logs"] = FakeExec(out="boom\n")
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, events=events)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "容器未能正常运行" in result.message
+    assert events.status_of("health") == "error"
+
+
+def test_pipeline_grafana_never_ready_fails_health():
+    handlers = base_handlers()
+    handlers["curl"] = FakeExec(out="000")
+    events = EventRecorder()
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       health_timeout=0.3)
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, events=events, config=cfg)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "健康检查超时" in result.message
+    assert any("等待 Grafana 就绪" in msg for _k, msg in events.progress)
+
+
+# ------------------------------------------------------------ 取消
+
+
+def test_pipeline_cancel_before_start():
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=base_handlers(), events=events,
+                                       cancel=lambda: True)
+    result = pipeline.run()
+    assert result.ok is False
+    assert result.cancelled is True
+    assert "已取消" in result.message
+    assert events.status_of("connect") == "error"
+    assert events.status_of("done") == "skip"
+
+
+def test_pipeline_reuses_existing_connection():
+    events = EventRecorder()
+    client = FakeSSHClient(handlers=base_handlers())
+    host = RemoteHost(client_factory=lambda *a: client)
+    host.connect("10.0.0.5", 22, "root", "pw")
+    docker = DockerOps(host)
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"])
+    pipeline = DeployPipeline(host, docker, cfg, ScriptedInteraction(), events)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert any("复用现有连接" in m for m, _l in events.logs)
+
+
+# ------------------------------------------------------------ 进度事件
+
+
+def test_pipeline_emits_progress_messages():
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=base_handlers(), events=events)
+    pipeline.run()
+    progress_keys = [key for key, _m in events.progress]
+    # 每个核心步骤都有步内进度
+    for key in ("connect", "env", "images", "config", "upload", "start", "health"):
+        assert key in progress_keys, key
+
+
+# ------------------------------------------------------------ 卸载
+
+
+def test_uninstall_stops_and_removes_data():
+    handlers = {
+        "test -d": FakeExec(out="yes\n"),
+        "down": FakeExec(out="[+] Running 2/2\n", code=0),
+        "rm -rf": FakeExec(code=0),
+    }
+    client = FakeSSHClient(handlers=handlers)
+    host = RemoteHost(client_factory=lambda *a: client)
+    host.connect("h", 22, "u", "p")
+    docker = DockerOps(host)
+    events = EventRecorder()
+    flow = UninstallFlow(docker, "/root/ucm-observability", events, remove_data=True)
+    assert flow.run() is True
+    assert events.status_of("stop") == "ok"
+    assert events.status_of("clean") == "ok"
+    assert any("rm -rf" in cmd for cmd in client.commands)
+
+
+def test_uninstall_missing_dir_is_ok():
+    handlers = {"test -d": FakeExec(out="no\n")}
+    client = FakeSSHClient(handlers=handlers)
+    host = RemoteHost(client_factory=lambda *a: client)
+    host.connect("h", 22, "u", "p")
+    docker = DockerOps(host)
+    events = EventRecorder()
+    flow = UninstallFlow(docker, "/root/none", events, remove_data=True)
+    assert flow.run() is True
+    assert "无已部署服务" in events.step_message("stop")
+
+
+def test_uninstall_down_failure_skips_clean():
+    handlers = {
+        "test -d": FakeExec(out="yes\n"),
+        "down": FakeExec(out="error\n", code=1),
+    }
+    client = FakeSSHClient(handlers=handlers)
+    host = RemoteHost(client_factory=lambda *a: client)
+    host.connect("h", 22, "u", "p")
+    docker = DockerOps(host)
+    events = EventRecorder()
+    flow = UninstallFlow(docker, "/root/ucm-observability", events, remove_data=True)
+    assert flow.run() is False
+    assert events.status_of("stop") == "error"
+    assert events.status_of("clean") == "skip"
+
+
+def test_uninstall_keeps_data_when_asked():
+    handlers = {
+        "test -d": FakeExec(out="yes\n"),
+        "down": FakeExec(out="", code=0),
+    }
+    client = FakeSSHClient(handlers=handlers)
+    host = RemoteHost(client_factory=lambda *a: client)
+    host.connect("h", 22, "u", "p")
+    docker = DockerOps(host)
+    events = EventRecorder()
+    flow = UninstallFlow(docker, "/root/ucm-observability", events, remove_data=False)
+    assert flow.run() is True
+    assert not any("rm -rf" in cmd for cmd in client.commands)
+    assert "保留" in events.step_message("clean")
