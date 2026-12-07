@@ -71,11 +71,19 @@ image ID 与镜像名不同：tag 可以被随意打到不同内容上，**image
 - 新签名 `_load_image_from_tar(svc, required_image, tar_path=None)`，
   `tar_path=None` 时保持原有弹窗选择；
 - 上传前先做 2.2 的本地校验（坏包在**上传前**即失败，不浪费几百 MB 流量）；
+- 上传前还会做**逐层数据摘要校验**（`_verify_layer_digests`，与 `docker load`
+  的 diffID 校验同一标准）：读取包内 config JSON 的 `rootfs.diff_ids`，逐层
+  流式计算 SHA-256（gzip 层按解压后内容计算）比对。**下载不完整的坏包**
+  （真实案例：1 GB 的 grafana 包传完后 `docker load` 报 `invalid diffID`）
+  会在**上传前**被拦截，并指明第几层、期望/实际摘要各是什么；
 - 各失败路径的 `detail` 均携带具体原因：
   - `镜像包文件不存在或已被移动: <路径>`
   - `镜像包校验失败: <具体原因>`
+  - `镜像包内容校验失败: 第 N 层数据校验失败: 期望 sha256:..., 实际 sha256:...
+    镜像包很可能下载不完整或已损坏, 请删除后重新下载; ...`
   - `镜像包上传失败: <异常>`
-  - `docker load 退出码 <N>: <错误输出片段>`
+  - `docker load 退出码 <N>: <错误输出片段> (镜像包已通过本地逐层校验,
+    若仍失败请检查服务器磁盘空间 df -h 与 docker 状态)`
   - `docker tag <a> -> <b> 失败: <错误输出片段>`
   - `导入后未发现所需镜像 <X> (docker load 后镜像列表无新增; 包内容: ...)`
 
@@ -99,7 +107,7 @@ image ID 与镜像名不同：tag 可以被随意打到不同内容上，**image
 ## 3. 验证记录
 
 - **语法检查**：`python -m py_compile deploy_client.pyw` 通过；
-- **单元级 smoke 测试**（`importlib` 加载模块，不启动 GUI），共 **62 项全部通过**：
+- **单元级 smoke 测试**（`importlib` 加载模块，不启动 GUI），共 **83 项全部通过**：
   - `error_excerpt()`（5 项）：compose 拉取超时输出 → 正确挑出两行 Error、
     排除 Pulling/Interrupted 噪音；无关键词回退末尾行；空输出空串；超长截断带 `...` 前缀；
   - `_inspect_image_tar()`（7 项）：有效 tar / tar.gz（含多 RepoTags）通过；
@@ -108,24 +116,32 @@ image ID 与镜像名不同：tag 可以被随意打到不同内容上，**image
   - image ID 提取（4 项）：`Config` 字段去 `.json` 后缀 + 小写化；
     无 `.json` 后缀原样保留；manifest 无 `Config` → `image_id=None`；
     多条目 manifest 取首条目；
-  - `_load_image_from_tar()`（FakeApp/FakeRemote 注入，14 项）：
+  - `_verify_layer_digests()`（10 项）：合法多层 tar 通过；gzip 层按**解压后
+    内容**校验通过；**损坏的原始层 / 损坏的 gzip 层 → 报第 N 层 + 期望/实际
+    摘要 + "重新下载"建议**（真实案例的 `invalid diffID` 场景）；坏 gzip 流 →
+    解压失败原因；层数不匹配 / 层文件缺失 / 无 Config → 明确原因；0 层跳过；
+  - `_load_image_from_tar()`（FakeApp/FakeRemote 注入，17 项）：
     预选包成功导入并校验上传路径 `<部署目录>/images/`；包内镜像名不同 → 自动
     `docker tag` 补齐（.tar.gz 走 `gunzip -c` 管道）；`docker load` 失败 → detail 含
-    退出码与 `i/o timeout`；坏包/缺文件 → **0 次远程调用**即失败；弹窗取消 →
-    明确 detail；上传异常、导入后无新增镜像 → detail 均带原因；
-  - `_sync_preselected_package()`（14 项）：**ID 一致 → 返回 "consistent"、
+    退出码与 `i/o timeout` + "本地已校验, 请查服务器磁盘"提示；
+    **损坏的包 → 上传前拦截, 0 次远程调用 / 0 次上传**；坏包/缺文件 →
+    **0 次远程调用**即失败；弹窗取消 → 明确 detail；上传异常、导入后无新增镜像 →
+    detail 均带原因；
+  - `_sync_preselected_package()`（15 项）：**ID 一致 → 返回 "consistent"、
     0 次上传、恰好 1 次远程调用（docker inspect）、不执行 docker load/tag**（服务器返回
     大写 ID 也能匹配，验证 lower 处理）；**不一致 → 导入包**（1 次上传 + docker load，
-    日志说明两侧 ID）；inspect 失败 / 包无 Config（无法取 ID）→ 保守导入；
+    日志说明两侧 ID）；inspect 失败 → 保守导入；包无 Config → 拒绝（无法校验层）；
     坏包 → `(False, 原因)` 且 0 次远程调用；
-  - 源码接线检查（18 项）：UI 行、事件处理、部署自动导入分支位置（先于交互弹窗）、
+  - 源码接线检查（23 项）：UI 行、事件处理、部署自动导入分支位置（先于交互弹窗）、
     一致性比较调用与日志锚点、`docker inspect --format '{{.Id}}'` 命令、
-    无法取包 ID 的回退处理、compose up / verify / docker rm 的详细报错、拉取失败离线建议等
+    无法取包 ID 的回退处理、逐层校验方法与调用位置（**先于上传**）、损坏建议文案、
+    compose up / verify / docker rm 的详细报错、拉取失败离线建议等
     关键锚点均存在；旧的 "未使用预选镜像包" 提示确认已移除；
 - **人工路径走查**（代码走查）：
   - 预选镜像包 → 服务器缺镜像 → 无弹窗自动上传导入 → compose 直接用本地镜像 ✓
   - 服务器已有镜像 + 预选了包 → image ID 一致 → 不上传直接用服务器镜像 ✓
   - 服务器已有镜像 + 预选了包 → image ID 不一致 → 导入预选包覆盖同名 tag ✓
+  - 下载损坏的镜像包（invalid diffID 场景）→ 本地逐层校验拦截, 0 次上传 ✓
   - compose 拉取超时 → 弹窗直接显示 `i/o timeout` 原因与离线包建议 ✓
 
 ## 4. 行为变化说明（面向用户）
@@ -135,5 +151,6 @@ image ID 与镜像名不同：tag 可以被随意打到不同内容上，**image
 | 新增 UI | "容器镜像与端口" 区新增 离线镜像包 预选按钮（可随时"清除"） |
 | 离线部署 | 预选包后部署全自动导入，无需在部署中途弹窗选择 |
 | 镜像去重 | 服务器已有镜像且与预选包内容一致 (image ID 相同) 时不重复上传，直接使用服务器镜像；不一致时导入包更新 |
+| 坏包拦截 | 上传前逐层校验数据摘要 (与 docker load 同一标准)，下载不完整的包在上传前即被拦截并指出第几层不匹配，不再白传几百 MB / 1GB |
 | 报错内容 | 失败弹窗/日志直接给出具体原因；拉取超时附离线导入建议 |
 | 向后兼容 | 未预选包时行为与之前完全一致（弹窗三选项不变） |

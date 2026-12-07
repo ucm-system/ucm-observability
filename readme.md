@@ -11,7 +11,7 @@
   如果服务器上未找到镜像，部署工具会尝试 `docker pull` 下载，也可以从以下地址下载镜像包并导入服务器:
   - [Grafana 镜像包下载](https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Grafana)（对应镜像 `grafana/grafana:latest`）
   - [Prometheus 镜像包下载](https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Prometheus)（对应镜像 `prom/prometheus:latest`）
-  - 也可在部署工具界面预选本地镜像包（`.tar` / `.tar.gz`），部署时自动上传并 `docker load` 导入，无需服务器连接外网
+  - 也可在部署工具界面预选本地镜像包（`.tar` / `.tar.gz`），部署时自动上传并 `docker load` 导入，无需服务器连接外网（上传前逐层校验包数据完整性，坏包不会白传）
 
 
 ## 一键部署（for Windows PC）

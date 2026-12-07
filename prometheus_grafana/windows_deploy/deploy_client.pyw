@@ -1478,6 +1478,116 @@ class DeployApp(tk.Tk):
             return False, "镜像包内没有带名称的镜像 (RepoTags 为空, 请用 docker save <镜像名:tag> 重新导出)", [], None
         return True, "", tags, image_id
 
+    @staticmethod
+    def _verify_layer_digests(path):
+        """逐层校验镜像包数据完整性 (与 docker load 的 diffID 校验一致).
+
+        docker load 导入时会重新计算每层数据的 sha256 摘要, 并与镜像配置文件中的
+        rootfs.diff_ids 比对, 不一致即报 invalid diffID 并失败 —— 几乎总是镜像包
+        本身损坏 (常见于下载不完整). 上传前在本地做同样的校验, 可在浪费几百 MB
+        甚至 1GB 传输之前发现坏包. 返回 (ok, detail).
+        """
+        import gzip
+        import hashlib
+        import tarfile
+        import zlib
+
+        class _Peeked:
+            """把已预读的头部字节拼回流前面, 供 gzip 解压使用."""
+            def __init__(self, stream, head):
+                self._s = stream
+                self._head = head
+            def read(self, n=-1):
+                if not self._head:
+                    return self._s.read(n)
+                if n is None or n < 0:
+                    data = self._head + self._s.read()
+                    self._head = b""
+                    return data
+                data, self._head = self._head[:n], self._head[n:]
+                if len(data) < n:
+                    data += self._s.read(n - len(data))
+                return data
+
+        try:
+            tf = tarfile.open(path, "r:*")
+        except tarfile.ReadError as e:
+            return False, f"文件不是有效的 tar 归档: {e}"
+        except (OSError, EOFError) as e:
+            return False, f"读取镜像包文件失败: {e}"
+        with tf:
+            names = tf.getnames()
+            m_member = next((n for n in names if os.path.basename(n) == "manifest.json"), None)
+            if not m_member:
+                return False, "未找到 manifest.json, 无法校验镜像层"
+            try:
+                manifest = json.loads(tf.extractfile(m_member).read().decode("utf-8", "replace"))
+                entry = (manifest or [{}])[0] or {}
+                cfg_name = str(entry.get("Config") or "")
+                layers = [str(x) for x in (entry.get("Layers") or [])]
+            except (ValueError, TypeError, OSError, EOFError) as e:
+                return False, f"读取镜像包清单失败: {e}"
+            if not cfg_name:
+                return False, "manifest.json 缺少 Config 字段 (不是 docker save 导出的镜像包)"
+            c_member = next(
+                (n for n in names if n == cfg_name or os.path.basename(n) == os.path.basename(cfg_name)),
+                None,
+            )
+            if not c_member:
+                return False, f"未找到镜像配置文件: {cfg_name}"
+            try:
+                cfg = json.loads(tf.extractfile(c_member).read().decode("utf-8", "replace")) or {}
+                diff_ids = [str(d) for d in ((cfg.get("rootfs") or {}).get("diff_ids") or [])]
+            except (ValueError, TypeError, OSError, EOFError) as e:
+                return False, f"读取镜像配置文件失败: {cfg_name} ({e})"
+            if not layers and not diff_ids:
+                return True, "无镜像层数据, 跳过层校验"
+            if len(diff_ids) != len(layers):
+                return False, f"镜像层数不匹配: manifest 列出 {len(layers)} 层, 配置声明 {len(diff_ids)} 层"
+            for i, layer_name in enumerate(layers):
+                l_member = next(
+                    (n for n in names
+                     if n == layer_name or os.path.basename(n) == os.path.basename(layer_name)),
+                    None,
+                )
+                if not l_member:
+                    return False, f"未找到第 {i + 1} 层数据: {layer_name}"
+                stream = tf.extractfile(l_member)
+                if stream is None:
+                    return False, f"第 {i + 1} 层数据无法读取: {layer_name}"
+                h = hashlib.sha256()
+                try:
+                    head = stream.read(2)
+                    if head == b"\x1f\x8b":
+                        # gzip 压缩层: diffID 摘要计算的是解压后的数据
+                        with gzip.GzipFile(fileobj=_Peeked(stream, head)) as gz:
+                            while True:
+                                chunk = gz.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                h.update(chunk)
+                    else:
+                        if head:
+                            h.update(head)
+                        while True:
+                            chunk = stream.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                except (OSError, EOFError, ValueError, zlib.error) as e:
+                    return False, f"第 {i + 1} 层数据读取/解压失败: {layer_name} ({e})"
+                got = "sha256:" + h.hexdigest()
+                want = diff_ids[i].strip().lower()
+                if not want.startswith("sha256:"):
+                    want = "sha256:" + want
+                if got != want:
+                    return False, (
+                        f"第 {i + 1} 层数据校验失败: 期望 {want}, 实际 {got}. "
+                        f"镜像包很可能下载不完整或已损坏, 请删除后重新下载; "
+                        f"若重新下载后仍报同样错误, 说明源文件有问题, 请反馈给镜像包发布方"
+                    )
+        return True, f"{len(layers)} 层数据摘要全部匹配"
+
     def _sync_preselected_package(self, svc, required, pkg_path):
         """服务器已有 required 镜像且用户预选了镜像包时的同步策略。
 
@@ -1539,6 +1649,15 @@ class DeployApp(tk.Tk):
                 f"导入后将自动 docker tag 补齐", "warn",
             )
 
+        # docker load 会逐层重算数据摘要, 坏包往往要等上传完才暴露
+        # (invalid diffID); 上传前先在本地做同样的逐层校验, 避免白传几百 MB
+        self.log("校验镜像包各层数据完整性 (大包约需数秒) ...", "info")
+        v_ok, v_detail = self._verify_layer_digests(tar_path)
+        if not v_ok:
+            self.log(f"镜像包内容校验失败: {v_detail}", "error")
+            return False, f"镜像包内容校验失败: {v_detail}"
+        self.log(f"镜像包内容校验通过: {v_detail}", "ok")
+
         # 镜像列表只取 stdout, 避免 stderr 噪音进入集合影响前后对比
         _, before, _err = self.remote.run("docker images --format '{{.Repository}}:{{.Tag}}'")
         before_set = {l.strip() for l in before.splitlines() if l.strip()}
@@ -1568,7 +1687,10 @@ class DeployApp(tk.Tk):
             self.log(merged)
         if code != 0:
             self.log("docker load 执行失败", "error")
-            return False, f"docker load 退出码 {code}: {error_excerpt(out, err) or '详见上方日志'}"
+            return False, (
+                f"docker load 退出码 {code}: {error_excerpt(out, err) or '详见上方日志'}"
+                f" (镜像包已通过本地逐层校验, 若仍失败请检查服务器磁盘空间 df -h 与 docker 状态)"
+            )
 
         _, after, _err2 = self.remote.run("docker images --format '{{.Repository}}:{{.Tag}}'")
         after_set = {l.strip() for l in after.splitlines() if l.strip()}
