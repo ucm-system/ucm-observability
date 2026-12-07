@@ -1,0 +1,583 @@
+# -*- coding: utf-8 -*-
+"""部署流水线: 8 步编排 + 步骤事件 + 交互钩子 + 取消.
+
+设计要点 (见 docs/design.md §4.4/§5):
+- UI 不做业务: 流水线通过 DeployEvents 汇报进度, 通过 Interaction 询问决策;
+- 单线程同步执行, UI 在工作线程调用 run();
+- 失败时当前步骤标记 error, 其后步骤标记 skip, run() 返回失败结果而非抛异常;
+- 镜像准备策略: 已存在 -> 预选离线包导入 -> 自动 docker pull -> 交互回退.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import shutil
+import tempfile
+import traceback
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional
+
+import yaml
+
+from ..resources import (DASHBOARDS_DIR, DATASOURCE_YML, PROVIDER_YML,
+                         load_compose_template, load_prometheus_template)
+from .dashboards import collect_dashboards, write_dashboards
+from .docker import DockerOps, LineDeduper, excerpt, normalize_image
+
+TARGET_RE = re.compile(r"^(\[[0-9a-fA-F:]+\]|[\w.-]+):(\d+)$")
+
+MAX_IMAGE_ATTEMPTS = 3
+
+
+class DeployFailed(RuntimeError):
+    """部署失败 (业务错误, 消息面向用户)."""
+
+
+class DeployCancelled(RuntimeError):
+    """用户取消."""
+
+
+def parse_targets(text: str) -> List[str]:
+    """解析多行 vLLM 目标 (host:port), 非法行抛 ValueError."""
+    targets: List[str] = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        cleaned = re.sub(r"^https?://", "", line).split("/")[0].strip()
+        if not TARGET_RE.match(cleaned):
+            raise ValueError(
+                "vLLM 地址格式不正确: %r (应为 host:port, 例如 10.0.0.5:8000 或 [::1]:8000)" % raw
+            )
+        targets.append(cleaned)
+    return targets
+
+
+# ---------------------------------------------------------------- 数据结构
+
+
+@dataclass
+class DeployConfig:
+    host: str = ""
+    port: int = 22
+    username: str = "root"
+    password: str = ""
+    prometheus_image: str = "prom/prometheus:latest"
+    grafana_image: str = "grafana/grafana:latest"
+    prometheus_port: int = 9090
+    grafana_port: int = 3000
+    vllm_targets: List[str] = field(default_factory=list)
+    deploy_dir: str = "~/ucm-observability"
+    custom_dashboards: List[str] = field(default_factory=list)
+    offline_tars: Dict[str, str] = field(default_factory=dict)
+    health_timeout: float = 90.0
+
+
+@dataclass
+class StepInfo:
+    key: str
+    title: str
+    index: int
+    total: int
+
+    def label(self) -> str:
+        return "步骤 %d/%d: %s" % (self.index, self.total, self.title)
+
+
+@dataclass
+class DeployResult:
+    ok: bool = False
+    grafana_url: str = ""
+    prometheus_url: str = ""
+    username: str = "admin"
+    password: str = "admin"
+    remote_dir: str = ""
+    message: str = ""
+    cancelled: bool = False
+
+
+class DeployEvents:
+    """流水线事件接收器; UI 与 DT 测试各自实现覆写."""
+
+    def on_step_start(self, step: StepInfo):
+        pass
+
+    def on_step_end(self, step: StepInfo, status: str, message: str):
+        """status: 'ok' | 'error' | 'skip'."""
+
+    def on_progress(self, step: StepInfo, message: str):
+        pass
+
+    def on_log(self, message: str, level: str = "info"):
+        pass
+
+
+class Interaction:
+    """交互钩子; UI 用对话框实现, DT 测试用脚本实现."""
+
+    def confirm(self, title: str, message: str) -> bool:
+        return True
+
+    def choose_image_source(self, svc: str, image: str, reason: str) -> str:
+        """返回 'pull' | 'tar' | 'abort'."""
+        return "abort"
+
+    def pick_tar_file(self, svc: str) -> Optional[str]:
+        return None
+
+
+# ---------------------------------------------------------------- 流水线
+
+
+class DeployPipeline:
+    STEPS = [
+        ("connect", "连接执行机"),
+        ("env", "检查环境"),
+        ("images", "准备镜像"),
+        ("config", "生成配置"),
+        ("upload", "上传文件"),
+        ("start", "启动服务"),
+        ("health", "健康检查"),
+        ("done", "部署完成"),
+    ]
+
+    def __init__(self, remote, docker: DockerOps, config: DeployConfig,
+                 interaction: Interaction, events: DeployEvents,
+                 cancel: Optional[Callable[[], bool]] = None):
+        self.remote = remote
+        self.docker = docker
+        self.config = config
+        self.interaction = interaction
+        self.events = events
+        self._cancel = cancel or (lambda: False)
+        self._images: Dict[str, str] = {}
+        self._remote_dir = ""
+        self._staging = ""
+
+    # ------------------------------------------------------------ 入口
+
+    def run(self) -> DeployResult:
+        try:
+            self._validate()
+        except DeployFailed as exc:
+            return DeployResult(ok=False, message="部署失败: %s" % exc)
+        self._images = {
+            "prometheus": normalize_image(self.config.prometheus_image),
+            "grafana": normalize_image(self.config.grafana_image),
+        }
+        aborting = False
+        cancelled = False
+        failure: Optional[Exception] = None
+        try:
+            for index, (key, title) in enumerate(self.STEPS, start=1):
+                step = StepInfo(key, title, index, len(self.STEPS))
+                if aborting:
+                    self._end(step, "skip", "已跳过")
+                    continue
+                self._start(step)
+                try:
+                    handler = getattr(self, "_step_" + key)
+                    message = handler(step) or ""
+                    self._end(step, "ok", message)
+                except DeployCancelled as exc:
+                    cancelled = True
+                    aborting = True
+                    self._end(step, "error", "已取消: %s" % (exc or "用户请求取消"))
+                except Exception as exc:  # noqa: BLE001 - 统一转换为结果
+                    aborting = True
+                    failure = exc
+                    self._end(step, "error", str(exc))
+                    if not isinstance(exc, DeployFailed):
+                        self.log(traceback.format_exc(), "error")
+        finally:
+            if self._staging:
+                shutil.rmtree(self._staging, ignore_errors=True)
+
+        result = DeployResult(
+            ok=not aborting,
+            cancelled=cancelled,
+            remote_dir=self._remote_dir,
+        )
+        result.grafana_url = "http://%s:%d" % (self.config.host, self.config.grafana_port)
+        result.prometheus_url = "http://%s:%d" % (self.config.host, self.config.prometheus_port)
+        if aborting:
+            result.message = "已取消部署" if cancelled else "部署失败: %s" % failure
+        else:
+            result.message = "部署成功"
+        return result
+
+    # ------------------------------------------------------------ 事件辅助
+
+    def log(self, message: str, level: str = "info"):
+        self.events.on_log(message, level)
+
+    def _progress(self, step: StepInfo, message: str):
+        self.events.on_progress(step, message)
+
+    def _start(self, step: StepInfo):
+        self.log("==== %s ====" % step.label())
+        self.events.on_step_start(step)
+
+    def _end(self, step: StepInfo, status: str, message: str):
+        self.events.on_step_end(step, status, message)
+        if status == "ok" and message:
+            self.log("完成: %s" % message, "ok")
+        elif status == "error":
+            self.log("失败: %s" % message, "error")
+
+    def _check_cancel(self):
+        if self._cancel():
+            raise DeployCancelled("用户请求取消")
+
+    # ------------------------------------------------------------ 校验
+
+    def _validate(self):
+        config = self.config
+        if not config.host.strip():
+            raise DeployFailed("请填写执行机地址")
+        if not (1 <= int(config.port) <= 65535):
+            raise DeployFailed("SSH 端口无效: %s" % config.port)
+        if not config.username.strip():
+            raise DeployFailed("请填写 SSH 用户名")
+        for name, port in (("Prometheus", config.prometheus_port),
+                           ("Grafana", config.grafana_port)):
+            if not (1 <= int(port) <= 65535):
+                raise DeployFailed("%s 端口无效: %s" % (name, port))
+        if not config.vllm_targets:
+            raise DeployFailed("请至少填写一个 vLLM 服务地址 (host:port)")
+        for image in (config.prometheus_image, config.grafana_image):
+            if not (image or "").strip():
+                raise DeployFailed("容器镜像名不能为空")
+        if not (config.deploy_dir or "").strip():
+            raise DeployFailed("部署目录不能为空")
+
+    # ------------------------------------------------------------ 各步骤
+
+    def _step_connect(self, step: StepInfo) -> str:
+        self._check_cancel()
+        config = self.config
+        if self.remote.is_connected():
+            self.log("SSH 已连接, 复用现有连接 (%s@%s)" % (config.username, config.host))
+            return "SSH 已连接"
+        self._progress(step, "正在连接 %s@%s:%s ..." % (config.username, config.host, config.port))
+        try:
+            self.remote.connect(config.host, int(config.port),
+                                config.username, config.password)
+        except Exception as exc:  # noqa: BLE001 - 网络错误统一处理
+            raise DeployFailed(
+                "SSH 连接失败: %s (请检查地址/端口/账号密码)" % exc
+            )
+        self._progress(step, "SSH 连接成功")
+        return "SSH 连接成功"
+
+    def _step_env(self, step: StepInfo) -> str:
+        self._check_cancel()
+        self._progress(step, "检查 docker 与 docker compose ...")
+        self.docker.check_docker()
+        self.docker.ensure_compose()
+        home = self.docker.home_dir()
+        self._remote_dir = self._resolve_deploy_dir(home)
+        self.log("部署目录: %s" % self._remote_dir)
+        ports = (self.config.prometheus_port, self.config.grafana_port)
+        conflicts = self.docker.port_conflicts(ports)
+        if conflicts:
+            self.log(
+                "端口被其他进程占用: %s" % ", ".join(str(p) for p in conflicts),
+                "warn",
+            )
+            ok = self.interaction.confirm(
+                "端口被占用",
+                "以下端口已被非 docker 进程占用: %s\n是否仍要继续部署?"
+                % ", ".join(str(p) for p in conflicts),
+            )
+            if not ok:
+                raise DeployFailed("用户取消: 端口被占用 (%s)"
+                                   % ", ".join(str(p) for p in conflicts))
+            self.log("用户选择继续 (端口: %s)" % ", ".join(map(str, conflicts)), "warn")
+        else:
+            self._progress(step, "端口检查通过: %s 空闲"
+                           % ", ".join(str(p) for p in ports))
+        return "环境就绪 (部署目录 %s)" % self._remote_dir
+
+    def _resolve_deploy_dir(self, home: str) -> str:
+        deploy_dir = self.config.deploy_dir.strip()
+        if deploy_dir.startswith("~"):
+            deploy_dir = home + deploy_dir[1:]
+        elif not deploy_dir.startswith("/"):
+            deploy_dir = home + "/" + deploy_dir
+        return deploy_dir.rstrip("/") or "/"
+
+    def _step_images(self, step: StepInfo) -> str:
+        summary = []
+        for svc in ("prometheus", "grafana"):
+            self._check_cancel()
+            summary.append("%s: %s" % (svc, self._ensure_image(step, svc)))
+        return "; ".join(summary)
+
+    def _ensure_image(self, step: StepInfo, svc: str) -> str:
+        image = self._images[svc]
+        self._progress(step, "[%s] 检查镜像 %s ..." % (svc, image))
+        if self.docker.image_exists(image):
+            self._progress(step, "[%s] 镜像已存在, 跳过下载" % svc)
+            return image
+
+        preselected = self.config.offline_tars.get(svc)
+        if preselected:
+            if os.path.isfile(preselected):
+                self.log("[%s] 使用预选离线镜像包: %s" % (svc, preselected))
+                self._images[svc] = self._load_tar(step, svc, preselected, image)
+                return self._images[svc]
+            self.log("[%s] 预选镜像包已不存在, 忽略: %s" % (svc, preselected), "warn")
+
+        self._progress(step, "[%s] 镜像 %s 不存在, 自动 docker pull ..." % (svc, image))
+        result = self._pull(step, image)
+        if result.code == 0 and self.docker.image_exists(image):
+            return image
+
+        reason = excerpt(result.out or "无输出")
+        for attempt in range(1, MAX_IMAGE_ATTEMPTS + 1):
+            action = self.interaction.choose_image_source(svc, image, reason)
+            if action == "abort":
+                raise DeployFailed("用户终止: 无法准备服务 [%s] 的镜像 %s" % (svc, image))
+            if action == "pull":
+                self.log("[%s] 重试 docker pull (第 %d 次) ..." % (svc, attempt))
+                result = self._pull(step, image)
+                if result.code == 0 and self.docker.image_exists(image):
+                    return image
+                reason = excerpt(result.out or "无输出")
+                continue
+            if action == "tar":
+                path = self.interaction.pick_tar_file(svc)
+                if path:
+                    self._images[svc] = self._load_tar(step, svc, path, image)
+                    return self._images[svc]
+                self.log("[%s] 未选择镜像包, 重新询问" % svc, "warn")
+        raise DeployFailed(
+            "镜像准备失败: %s (已尝试 %d 次仍无法获取)" % (image, MAX_IMAGE_ATTEMPTS)
+        )
+
+    def _pull(self, step: StepInfo, image: str):
+        dedupe = LineDeduper(
+            lambda line: self._progress(step, line)
+        )
+        return self.docker.pull_image(image, on_line=dedupe)
+
+    def _load_tar(self, step: StepInfo, svc: str, local_tar: str, image: str) -> str:
+        images_dir = self._remote_dir + "/images"
+        total_size = os.path.getsize(local_tar)
+
+        def _on_progress(done: int, total: int):
+            percent = int(done * 100 / total) if total else 100
+            self._progress(
+                step,
+                "[%s] 上传镜像包: %d%% (%s / %s)"
+                % (svc, percent, _mb(done), _mb(total or total_size)),
+            )
+
+        def _on_line(line: str):
+            self._progress(step, "[%s] %s" % (svc, line))
+
+        return self.docker.load_tar(
+            svc, local_tar, image, images_dir,
+            on_progress=_on_progress, on_line=_on_line,
+        )
+
+    def _step_config(self, step: StepInfo) -> str:
+        self._check_cancel()
+        self._staging = tempfile.mkdtemp(prefix="ucmobs_stage_")
+        self._progress(step, "生成 prometheus.yml (%d 个采集目标) ..."
+                       % len(self.config.vllm_targets))
+        self._stage_prometheus()
+        self._progress(step, "生成 docker-compose.yaml ...")
+        self._stage_compose()
+        shutil.copy(DATASOURCE_YML, os.path.join(self._staging, "grafana-datasource.yml"))
+        shutil.copy(PROVIDER_YML, os.path.join(self._staging, "grafana-dashboard-provider.yml"))
+
+        custom_count = len(self.config.custom_dashboards)
+        self._progress(step, "收集面板 (内置 + 自定义 %d 个) ..." % custom_count)
+        items = collect_dashboards(
+            DASHBOARDS_DIR, self.config.custom_dashboards,
+            log=lambda message, level="info": self.log(message, level),
+        )
+        write_dashboards(items, os.path.join(self._staging, "dashboards"))
+        self.log("待导入面板 %d 个: %s"
+                 % (len(items), ", ".join(item.title for item in items)))
+        return "配置已生成 (面板 %d 个)" % len(items)
+
+    def _stage_prometheus(self):
+        data = load_prometheus_template()
+        scrape_configs = []
+        for index, target in enumerate(self.config.vllm_targets, start=1):
+            job_name = "vllm" if index == 1 else "vllm-%d" % index
+            scrape_configs.append({
+                "job_name": job_name,
+                "static_configs": [{"targets": [target]}],
+            })
+        data["scrape_configs"] = scrape_configs
+        with open(os.path.join(self._staging, "prometheus.yml"), "w", encoding="utf-8") as fh:
+            yaml.safe_dump(data, fh, sort_keys=False, allow_unicode=True)
+
+    def _stage_compose(self):
+        compose = load_compose_template()
+        services = compose.setdefault("services", {})
+        persistence = {
+            "prometheus": "${PWD}/prom-data:/prometheus",
+            "grafana": "${PWD}/grafana-data:/var/lib/grafana",
+        }
+        ports = {
+            "prometheus": "%d:9090" % int(self.config.prometheus_port),
+            "grafana": "%d:3000" % int(self.config.grafana_port),
+        }
+        for svc, image in self._images.items():
+            service = services.get(svc)
+            if service is None:
+                continue
+            if image:
+                service["image"] = image
+            service["ports"] = [ports[svc]]
+            service["restart"] = "unless-stopped"
+            volumes = service.setdefault("volumes", [])
+            if persistence[svc] not in volumes:
+                volumes.append(persistence[svc])
+        with open(os.path.join(self._staging, "docker-compose.yaml"), "w", encoding="utf-8") as fh:
+            yaml.safe_dump(compose, fh, sort_keys=False, allow_unicode=True)
+
+    def _step_upload(self, step: StepInfo) -> str:
+        self._check_cancel()
+        data_dirs = [self._remote_dir,
+                     self._remote_dir + "/prom-data",
+                     self._remote_dir + "/grafana-data"]
+        self.docker.make_dirs(*data_dirs)
+        self._progress(step, "上传部署文件到 %s ..." % self._remote_dir)
+
+        def _on_file(rel: str, index: int, count: int):
+            self._progress(step, "上传 %s (%d/%d) ..." % (rel, index, count))
+
+        uploaded = self.remote.upload_dir(self._staging, self._remote_dir, on_file=_on_file)
+        return "已上传 %d 个文件" % len(uploaded)
+
+    def _step_start(self, step: StepInfo) -> str:
+        self._check_cancel()
+        result = self.docker.compose_up(
+            self._remote_dir,
+            on_line=lambda line: self._progress(step, line),
+        )
+        if result.code != 0:
+            logs = self.docker.compose_logs(self._remote_dir)
+            if logs.out.strip():
+                self.log("---- docker compose logs ----", "error")
+                self.log(logs.out.strip(), "error")
+            raise DeployFailed("docker compose up 失败 (退出码 %d), 详见日志" % result.code)
+        return "容器已启动"
+
+    def _step_health(self, step: StepInfo) -> str:
+        self._check_cancel()
+        ps = self.docker.compose_ps(self._remote_dir)
+        self.log(ps.out.strip() or "(compose ps 无输出)")
+        if not self.docker.all_containers_up(ps.out):
+            logs = self.docker.compose_logs(self._remote_dir)
+            if logs.out.strip():
+                self.log("---- docker compose logs ----", "error")
+                self.log(logs.out.strip(), "error")
+            raise DeployFailed("容器未能正常运行, 详见日志")
+
+        self._progress(step, "容器运行正常, 等待 Grafana 就绪 ...")
+        ready = self.docker.wait_grafana_ready(
+            self.config.grafana_port, timeout=self.config.health_timeout,
+            on_poll=lambda attempt, timeout: self._progress(
+                step, "等待 Grafana 就绪 (第 %d 次探测, 最长 %.0fs) ..." % (attempt, timeout)
+            ),
+        )
+        if not ready:
+            if self._cancel():
+                raise DeployCancelled("等待 Grafana 就绪时取消")
+            logs = self.docker.compose_logs(self._remote_dir)
+            if logs.out.strip():
+                self.log("---- docker compose logs ----", "error")
+                self.log(logs.out.strip(), "error")
+            raise DeployFailed("Grafana 健康检查超时, 服务未就绪, 详见日志")
+        return "Prometheus 与 Grafana 均已就绪"
+
+    def _step_done(self, step: StepInfo) -> str:
+        result = DeployResult(ok=True)
+        result.grafana_url = "http://%s:%d" % (self.config.host, self.config.grafana_port)
+        result.prometheus_url = "http://%s:%d" % (self.config.host, self.config.prometheus_port)
+        self.log("==============================================", "ok")
+        self.log("部署成功!", "ok")
+        self.log("Grafana 面板:  %s  (账号 admin / admin)" % result.grafana_url, "ok")
+        self.log("Prometheus:    %s" % result.prometheus_url, "ok")
+        self.log("部署目录:      %s" % self._remote_dir, "info")
+        self.log("==============================================", "ok")
+        return "Grafana 面板: %s" % result.grafana_url
+
+
+# ---------------------------------------------------------------- 卸载
+
+
+class UninstallFlow:
+    STEPS = [
+        ("stop", "停止服务"),
+        ("clean", "清理文件"),
+    ]
+
+    def __init__(self, docker: DockerOps, remote_dir: str, events: DeployEvents,
+                 remove_data: bool = False, cancel: Optional[Callable[[], bool]] = None):
+        self.docker = docker
+        self.remote_dir = remote_dir
+        self.events = events
+        self.remove_data = remove_data
+        self._cancel = cancel or (lambda: False)
+
+    def run(self) -> bool:
+        failure: Optional[Exception] = None
+        for index, (key, title) in enumerate(self.STEPS, start=1):
+            step = StepInfo(key, title, index, len(self.STEPS))
+            if failure is not None:
+                self.events.on_step_end(step, "skip", "已跳过")
+                continue
+            self.events.on_log("==== %s ====" % step.label())
+            self.events.on_step_start(step)
+            try:
+                message = getattr(self, "_step_" + key)(step) or ""
+                self.events.on_step_end(step, "ok", message)
+            except Exception as exc:  # noqa: BLE001
+                failure = exc
+                self.events.on_step_end(step, "error", str(exc))
+                self.events.on_log("卸载失败: %s" % exc, "error")
+        return failure is None
+
+    def _remote_dir_exists(self) -> bool:
+        result = self.docker.host.run("test -d %s && echo yes || echo no"
+                                      % shlex.quote(self.remote_dir))
+        return result.out.strip().endswith("yes")
+
+    def _step_stop(self, step: StepInfo) -> str:
+        if self._cancel():
+            raise DeployCancelled()
+        if not self._remote_dir_exists():
+            self.events.on_log("部署目录不存在, 无需停止: %s" % self.remote_dir)
+            return "无已部署服务"
+        result = self.docker.compose_down(
+            self.remote_dir,
+            on_line=lambda line: self.events.on_progress(step, line),
+        )
+        if result.code != 0:
+            raise DeployFailed("docker compose down 失败: %s" % excerpt(result.combined))
+        return "容器已停止并移除"
+
+    def _step_clean(self, step: StepInfo) -> str:
+        if self._cancel():
+            raise DeployCancelled()
+        if self.remove_data:
+            self.docker.remove_dir(self.remote_dir)
+            return "已删除部署目录(含数据): %s" % self.remote_dir
+        return "已保留部署目录与数据: %s" % self.remote_dir
+
+
+def _mb(num_bytes: float) -> str:
+    value = num_bytes / (1024.0 * 1024.0)
+    if value >= 1024:
+        return "%.1fGB" % (value / 1024.0)
+    return "%.1fMB" % value
