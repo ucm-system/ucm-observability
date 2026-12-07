@@ -1,0 +1,164 @@
+# UCM Observability 一键部署工具 — 用户使用手册
+
+本工具是一个 Windows 图形界面程序, 用于把 **Prometheus + Grafana** 监控栈一键部署到远程执行机 (Linux 服务器), 并自动导入 vLLM 监控面板。
+
+- 无需在服务器上手工安装任何监控组件, 部署工具通过 SSH + Docker 完成 everything;
+- 部署过程分为 **8 个步骤**, 每一步的进度和日志都实时显示在界面上, 全程可见;
+- 内置 5 个 vLLM 监控面板自动导入, 也支持导入用户自己的 Grafana 面板 JSON;
+- 执行机无法访问外网时, 可上传本地离线镜像包导入;
+- 部署成功后一键打开 Grafana 网页。
+
+相关文档: [架构设计](design.md) | [DT 测试报告](dt-test-report.md) | [构建指南](../prometheus_grafana/windows_deploy/Readme.md)
+
+---
+
+## 1. 环境要求
+
+| 角色 | 要求 |
+|------|------|
+| 本机 (操作机) | Windows 10/11, 可联网或离线 (exe 版无需安装 Python) |
+| 执行机 (服务器) | Linux + 已安装 `docker` 和 `docker compose`; 开放 SSH 登录 |
+| 被监控服务 | 已启动的 vLLM 推理服务 (暴露 `/metrics` 指标端口) |
+
+> 执行机只需 docker, 不需要预装 Prometheus / Grafana / Node exporter 等任何监控组件。
+
+镜像获取 (二选一):
+- 联网: 工具自动 `docker pull` `prom/prometheus:latest` 与 `grafana/grafana:latest`;
+- 离线: 从以下地址提前下载镜像包到本机, 部署时选择上传:
+  - [Grafana 镜像包](https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Grafana)
+  - [Prometheus 镜像包](https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Prometheus)
+
+## 2. 获取与启动工具
+
+### 方式 A: 下载 exe (推荐)
+
+- 发布页下载: [Release page](https://github.com/ucm-system/ucm-observability/releases)
+- 或在 GitHub Actions 手动触发 `Build EXE` 工作流构建任意分支, 从 Artifacts 下载 `UCMObsDeploy-<分支>.exe`
+
+双击 `UCMObsDeploy.exe` 打开界面。
+
+### 方式 B: 源码运行
+
+```bash
+cd prometheus_grafana/windows_deploy
+pip install -r requirements.txt
+pythonw deploy_client.pyw     # 或双击 deploy_client.pyw
+```
+
+## 3. 界面总览
+
+界面自上而下分为 5 个区域:
+
+```
+┌─ SSH 连接 (执行机) ──────────────────────────────────┐
+│  主机 / 端口 / 用户名 / 密码, [连接测试] [断开]        │
+├─ 部署配置 ───────────────────────────────────────────┤
+│  镜像名与端口 (自动从模板读取, 可改)                   │
+│  部署目录 (默认 ~/ucm-observability)                  │
+│  离线镜像包预选 (可选)                                │
+│  vLLM 服务地址 (每行一个 host:port)                   │
+│  自定义面板 JSON 列表 (可选)                          │
+├─ 部署进度 ───────────────────────────────────────────┤
+│  8 个步骤的状态图标 + 当前动作详情 + 总进度条           │
+├─ 操作 ──────────────────────────────────────────────┤
+│  [开始部署] [取消] [打开 Grafana 面板] [卸载…]         │
+│                                    [导出日志…] [清空日志]│
+├─ 日志 ──────────────────────────────────────────────┤
+│  彩色滚动日志: info 黑 / 成功绿 / 警告橙 / 错误红       │
+└──────────────────────────────────────────────────────┘
+```
+
+- 主机、端口、用户名、vLLM 地址、镜像名、端口、部署目录和自定义面板列表会在部署/连接成功后保存到 `~/.ucmobs_deploy.json`, 下次打开自动回填; **密码不会保存**。
+- `连接测试` 成功后会同时探测执行机 docker 版本并显示在状态栏。
+
+## 4. 快速上手
+
+1. 填写 SSH 连接信息 (主机 / 端口 / 用户名 / 密码);
+2. 点击 **连接测试**, 确认提示 "SSH 连接成功" 且 docker 版本正常;
+3. 确认镜像名与端口 (已自动填入 `prom/prometheus:latest` / `grafana/grafana:latest` 与 9090 / 3000, 按需修改);
+4. 在 "vLLM 服务地址" 文本框填写要监控的服务, 每行一个, 格式 `host:port` (例如 `10.0.1.9:8000`);
+5. (可选) 添加自定义面板 JSON 或预选离线镜像包, 见后文;
+6. 点击 **开始部署**;
+7. 观察步骤面板与日志, 全部 8 步变绿后自动打开浏览器进入 Grafana (账号 `admin`, 密码 `admin`, 首次登录会要求改密码)。
+
+## 5. 部署流程详解 (8 步)
+
+| # | 步骤 | 做什么 | 失败时 |
+|---|------|--------|--------|
+| 1 | 连接执行机 | 建立 SSH 连接 | 检查地址/端口/账号密码; 端口是否被防火墙拦截 |
+| 2 | 检查环境 | 检查 docker / compose 版本, 解析部署目录, 检查 9090/3000 端口占用 | 未装 docker 需先安装; 端口被占用时可改端口或选择"仍然继续" |
+| 3 | 准备镜像 | 见下文 "镜像准备策略" | 可重试 pull / 换离线包 / 终止 |
+| 4 | 生成配置 | 按填写的 vLLM 地址生成 `prometheus.yml`, 按镜像/端口改写 `docker-compose.yaml`, 收集内置+自定义面板 | 一般为面板 JSON 无效, 按日志提示修改文件 |
+| 5 | 上传文件 | 把配置/面板/编排文件上传到执行机部署目录 | 检查磁盘空间与目录权限 |
+| 6 | 启动服务 | 远程执行 `docker compose up -d` | 日志会附上 `docker compose logs` 输出, 定位失败原因 |
+| 7 | 健康检查 | 确认容器全部运行, 轮询 Grafana `/api/health` 直到就绪 | 查看日志中的 compose 输出; 常见为镜像架构不符或端口映射被占用 |
+| 8 | 部署完成 | 输出访问地址汇总, 自动打开浏览器 | — |
+
+任一步失败时, 该步标红并停止, 后续步骤标记 "已跳过"; 可修改配置后重新点击 "开始部署" (已存在的镜像与数据目录会被复用, 不会重复下载)。
+
+## 6. 镜像准备策略 (第 3 步内部逻辑)
+
+对 Prometheus 和 Grafana 分别执行, 全自动优先:
+
+1. 镜像在执行机上 **已存在** → 跳过下载;
+2. 界面上 **预选了离线镜像包** → 上传该包并 `docker load` (显示上传百分比); 若包内镜像名与配置不一致会自动重打标签;
+3. 自动 `docker pull` (拉取过程逐行显示);
+4. pull 失败 → 弹窗询问: **重试 docker pull** / **选择本地镜像包** (上传导入) / **终止部署**, 弹窗内附离线包下载地址。
+
+因此执行机联网时通常无感知; 执行机离线时提前下载镜像包, 在弹窗或 "离线镜像包(可选)" 处选择即可。
+
+## 7. 自定义面板导入
+
+- 点击 **添加文件…** 选择一个或多个 Grafana 面板 JSON;
+- 支持 Grafana 网页 "Share → Export → Save JSON" 的导出格式 (`{"dashboard": {...}}` 包装会自动解包);
+- 文件必须含非空 `title` 字段, 否则添加时会提示无效;
+- 同一 `uid` 的自定义面板会 **覆盖** 内置面板 (相当于更新内置面板), 日志中会给出提示;
+- 文件名冲突自动加序号, 不会互相覆盖;
+- 面板通过 Grafana **文件式 provisioning** 导入 (远端 `dashboards/` 目录), 重启容器也不会丢。
+
+> 自定义面板数据源须使用内置的 `Prometheus` 数据源名才能正常查询。
+
+## 8. 卸载
+
+点击 **卸载…** (需先连接测试):
+1. 确认提示: 停止并移除监控栈容器 (`docker compose down`);
+2. 选择是否删除部署目录与历史数据 (Prometheus 指标、Grafana 配置与已导入面板)。
+
+选择保留数据时, 下次重新部署会沿用原有数据。
+
+## 9. 常见问题 (FAQ)
+
+**Q: SSH 连接失败?**
+确认地址/端口/用户名/密码; 执行机 `sshd` 是否允许密码登录 (`PasswordAuthentication yes`); 本机到执行机 22 端口网络是否可达。
+
+**Q: 提示 docker 不存在?**
+在执行机上安装: [docker](https://docs.docker.com/engine/install/) + [docker compose](https://docs.docker.com/compose/install/linux/#install-using-the-repository)。
+
+**Q: 端口被占用?**
+第 2 步会检测 9090 / 3000 端口。若被本部署之外的进程占用, 弹窗确认; 建议直接改 "部署配置" 里的端口再部署。已部署容器自身占用的端口不算冲突。
+
+**Q: docker pull 很慢或失败?**
+改用离线镜像包: 下载 `Grafana/Prometheus` 镜像 tar, 在 "离线镜像包(可选)" 处预选, 或在失败弹窗里选择 "选择本地镜像包"。
+
+**Q: 健康检查超时 (Grafana 未就绪)?**
+查看日志里的 `docker compose logs` 输出。常见原因: 镜像架构不匹配 (x86 机器导入了 arm64 包), 或端口映射冲突。
+
+**Q: Grafana 打开了但看不到 vLLM 指标?**
+- 确认 vLLM 服务已启动且 `/metrics` 可访问;
+- vLLM 地址填写的是 **执行机视角** 可达的地址: 若 vLLM 就跑在执行机本机, 填 `host.docker.internal:8000` (容器内访问宿主机) 或宿主机内网 IP, 不要填 `127.0.0.1:8000`;
+- 部署多个 vLLM 实例时每行一个地址, 会生成多个 scrape job。
+
+**Q: 想换端口/换镜像重新部署?**
+直接修改配置再点 "开始部署", 会重新生成配置并 `docker compose up -d` 重建容器, 已存在的镜像不会重新下载。
+
+**Q: 需要协助排查?**
+点击 **导出日志…** 保存完整日志, 反馈给维护者。
+
+## 10. 运行日志与文件位置
+
+| 位置 | 内容 |
+|------|------|
+| 本机 `~/.ucmobs_deploy.json` | 界面配置回填 (不含密码) |
+| 执行机 `~/ucm-observability/` | 部署产物: compose / 配置 / 面板 JSON |
+| 执行机 `~/ucm-observability/prom-data/` | Prometheus 指标持久化 |
+| 执行机 `~/ucm-observability/grafana-data/` | Grafana 数据持久化 (面板/账号) |
