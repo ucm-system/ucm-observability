@@ -1,0 +1,331 @@
+# -*- coding: utf-8 -*-
+"""Docker 操作封装 (镜像检查 / 拉取 / 离线导入 / compose 编排 / 端口 / 健康检查).
+
+设计要点 (见 docs/design.md §4.2):
+- 只依赖 host 的 run / run_stream / upload_file 三个能力, DT 测试用假 host;
+- 命令一律 shlex.quote, 目录由上层解析为绝对路径后传入;
+- pull/load 通过 run_stream 实时输出行, 供 UI 日志逐步显示.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import time
+from typing import Callable, Iterable, List, Optional, Set
+
+from .remote import CommandResult
+
+
+class DockerError(RuntimeError):
+    """Docker 操作失败."""
+
+
+def _noop_log(message, level="info"):
+    pass
+
+
+def human_size(num_bytes: float) -> str:
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024.0 or unit == "TB":
+            if unit == "B":
+                return "%d B" % int(value)
+            return "%.1f %s" % (value, unit)
+        value /= 1024.0
+    return "%.1f TB" % value
+
+
+def excerpt(text: str, limit: int = 400) -> str:
+    text = (text or "").strip().replace("\r", " ")
+    if len(text) <= limit:
+        return text
+    return "..." + text[-limit:]
+
+
+def normalize_image(image: str) -> str:
+    """补全缺省 tag: prom/prometheus -> prom/prometheus:latest."""
+    image = (image or "").strip()
+    if not image:
+        return image
+    tail = image.rsplit("/", 1)[-1]
+    if ":" not in tail and "@" not in tail:
+        return image + ":latest"
+    return image
+
+
+class LineDeduper:
+    """连续重复行去重 (docker pull 的 \\r 进度行防刷屏)."""
+
+    def __init__(self, sink: Optional[Callable[[str], None]]):
+        self._sink = sink
+        self._last: Optional[str] = None
+
+    def __call__(self, line: str):
+        if line == self._last:
+            return
+        self._last = line
+        if self._sink:
+            self._sink(line)
+
+
+class DockerOps:
+    """面向一台已连接执行机的 Docker 操作集合."""
+
+    def __init__(self, host, log: Optional[Callable] = None,
+                 cancelled: Optional[Callable[[], bool]] = None):
+        self.host = host
+        self._emit = log or _noop_log
+        self._cancelled = cancelled or (lambda: False)
+        self.compose_cmd = "docker compose"
+        self._has_curl: Optional[bool] = None
+
+    def log(self, message: str, level: str = "info"):
+        self._emit(message, level)
+
+    # ------------------------------------------------------------ 基础检查
+
+    def check_docker(self) -> str:
+        result = self.host.run("docker --version")
+        if result.code != 0 or not result.out.strip():
+            raise DockerError(
+                "执行机未安装 docker 或无法执行 docker 命令 (详见日志), "
+                "请先安装: https://docs.docker.com/engine/install/"
+            )
+        version = result.out.strip().splitlines()[-1]
+        self.log("docker: %s" % version, "ok")
+        return version
+
+    def ensure_compose(self) -> str:
+        result = self.host.run("docker compose version")
+        if result.code == 0 and result.out.strip():
+            self.compose_cmd = "docker compose"
+            self.log("docker compose (v2) 可用", "ok")
+            return self.compose_cmd
+        result = self.host.run("docker-compose --version")
+        if result.code == 0 and result.out.strip():
+            self.compose_cmd = "docker-compose"
+            self.log("docker-compose (v1) 可用", "ok")
+            return self.compose_cmd
+        raise DockerError(
+            "执行机未安装 docker compose (v1/v2 均未检测到), "
+            "请安装: https://docs.docker.com/compose/install/"
+        )
+
+    # ------------------------------------------------------------ 镜像
+
+    def image_exists(self, image: str) -> bool:
+        image = normalize_image(image)
+        if not image:
+            return False
+        query = shlex.quote(image)
+        result = self.host.run(
+            "docker images --filter reference=%s --format '{{.Repository}}:{{.Tag}}'" % query
+        )
+        return result.code == 0 and bool(result.out.strip())
+
+    def image_id(self, image: str) -> Optional[str]:
+        image = normalize_image(image)
+        if not image:
+            return None
+        query = shlex.quote(image)
+        result = self.host.run(
+            "docker images --filter reference=%s --format '{{.ID}}'" % query
+        )
+        if result.code != 0:
+            return None
+        return result.out.strip().splitlines()[0] if result.out.strip() else None
+
+    def pull_image(self, image: str,
+                   on_line: Optional[Callable[[str], None]] = None) -> CommandResult:
+        image = normalize_image(image)
+        self.log("开始 docker pull %s ..." % image)
+        result = self.host.run_stream(
+            "docker pull %s" % shlex.quote(image), timeout=1800, on_line=on_line
+        )
+        if result.code == 0:
+            self.log("docker pull 完成: %s" % image, "ok")
+        else:
+            self.log("docker pull 失败 (退出码 %d)" % result.code, "error")
+        return result
+
+    def load_tar(self, svc: str, local_tar: str, image: str,
+                 remote_images_dir: str,
+                 on_progress: Optional[Callable[[int, int], None]] = None,
+                 on_line: Optional[Callable[[str], None]] = None) -> str:
+        """上传本地镜像包并 docker load, 返回实际可用的镜像名.
+
+        - 优先校验目标镜像名; 包内镜像名不同时返回包内镜像名(上层用它改写 compose);
+        - 包内只有镜像 ID 时尝试 docker tag 成目标名.
+        """
+        image = normalize_image(image)
+        if not os.path.isfile(local_tar):
+            raise DockerError("本地镜像包不存在: %s" % local_tar)
+        base = os.path.basename(local_tar)
+        size = os.path.getsize(local_tar)
+        remote_tar = remote_images_dir.rstrip("/") + "/" + base
+
+        self.make_dirs(remote_images_dir)
+        self.log("上传镜像包 %s (%s) 到执行机 ..." % (base, human_size(size)))
+        self.host.upload_file(local_tar, remote_tar, progress=on_progress)
+        self.log("镜像包上传完成, 执行 docker load ...")
+
+        result = self.host.run_stream(
+            "docker load -i %s" % shlex.quote(remote_tar), timeout=1800, on_line=on_line
+        )
+        self.host.run("rm -f %s" % shlex.quote(remote_tar))
+
+        if result.code != 0:
+            raise DockerError(
+                "docker load 失败 (退出码 %d): %s" % (result.code, excerpt(result.out))
+            )
+        names = re.findall(r"Loaded image: (\S+)", result.out)
+        ids = re.findall(r"Loaded image ID: (\S+)", result.out)
+
+        if image in names or self.image_exists(image):
+            self.log("镜像导入成功: %s" % image, "ok")
+            return image
+        if names:
+            effective = names[0]
+            self.log(
+                "镜像包内为 %s, 与配置的 %s 不同, 部署将使用包内镜像名" % (effective, image),
+                "warn",
+            )
+            return effective
+        if ids:
+            tag_result = self.host.run("docker tag %s %s" % (shlex.quote(ids[0]), shlex.quote(image)))
+            if tag_result.code == 0:
+                self.log("镜像已重打标签为 %s" % image, "ok")
+                return image
+        raise DockerError(
+            "docker load 完成, 但未检测到镜像 %s (输出: %s)" % (image, excerpt(result.out))
+        )
+
+    # ------------------------------------------------------------ compose
+
+    def _in_dir(self, remote_dir: str, subcommand: str) -> str:
+        return "cd %s && %s %s" % (shlex.quote(remote_dir), self.compose_cmd, subcommand)
+
+    def compose_up(self, remote_dir: str,
+                   on_line: Optional[Callable[[str], None]] = None) -> CommandResult:
+        self.log("执行 docker compose up -d ...")
+        result = self.host.run_stream(self._in_dir(remote_dir, "up -d"),
+                                      timeout=900, on_line=on_line)
+        return result
+
+    def compose_ps(self, remote_dir: str) -> CommandResult:
+        return self.host.run(self._in_dir(remote_dir, "ps"), timeout=120)
+
+    def compose_down(self, remote_dir: str,
+                     on_line: Optional[Callable[[str], None]] = None) -> CommandResult:
+        return self.host.run_stream(self._in_dir(remote_dir, "down"),
+                                    timeout=300, on_line=on_line)
+
+    def compose_logs(self, remote_dir: str, tail: int = 200) -> CommandResult:
+        return self.host.run(self._in_dir(remote_dir, "logs --tail=%d" % tail), timeout=120)
+
+    @staticmethod
+    def all_containers_up(ps_text: str) -> bool:
+        rows = [line for line in (ps_text or "").splitlines() if line.strip()]
+        if len(rows) < 2:
+            return False
+        return all(
+            re.search(r"\b(up|running|healthy)\b", line, re.IGNORECASE)
+            for line in rows[1:]
+        )
+
+    # ------------------------------------------------------------ 目录
+
+    def make_dirs(self, *dirs: str):
+        for directory in dirs:
+            if not directory:
+                continue
+            result = self.host.run("mkdir -p %s" % shlex.quote(directory))
+            if result.code != 0:
+                raise DockerError(
+                    "创建远端目录失败: %s (%s)" % (directory, excerpt(result.combined))
+                )
+
+    def remove_dir(self, remote_dir: str):
+        result = self.host.run("rm -rf -- %s" % shlex.quote(remote_dir))
+        if result.code != 0:
+            raise DockerError(
+                "删除远端目录失败: %s (%s)" % (remote_dir, excerpt(result.combined))
+            )
+
+    def home_dir(self) -> str:
+        result = self.host.run("echo $HOME")
+        home = result.out.strip().splitlines()[0] if result.out.strip() else ""
+        if result.code != 0 or not home:
+            raise DockerError("无法获取执行机用户主目录 (echo $HOME)")
+        return home
+
+    # ------------------------------------------------------------ 端口
+
+    def listening_ports(self) -> Set[int]:
+        result = self.host.run("ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null")
+        ports: Set[int] = set()
+        for line in result.out.splitlines():
+            if "LISTEN" not in line:
+                continue
+            for match in re.finditer(r":(\d+)\s", line):
+                ports.add(int(match.group(1)))
+        return ports
+
+    def published_ports(self) -> Set[int]:
+        result = self.host.run("docker ps --format '{{.Ports}}'")
+        ports: Set[int] = set()
+        for segment in (result.out or "").replace(",", " ").split():
+            match = re.match(r".*?:(\d+)->", segment)
+            if match:
+                ports.add(int(match.group(1)))
+        return ports
+
+    def port_conflicts(self, ports: Iterable[int]) -> List[int]:
+        """返回被非本机 docker 容器占用的端口列表."""
+        candidates = list(dict.fromkeys(ports))
+        listening = self.listening_ports()
+        busy = [p for p in candidates if p in listening]
+        if not busy:
+            return []
+        published = self.published_ports()
+        return [p for p in busy if p not in published]
+
+    # ------------------------------------------------------------ 健康检查
+
+    def _detect_curl(self) -> bool:
+        if self._has_curl is None:
+            result = self.host.run("command -v curl >/dev/null 2>&1 && echo yes || echo no")
+            self._has_curl = result.out.strip().endswith("yes")
+        return self._has_curl
+
+    def probe_http_ok(self, url: str, timeout: int = 5) -> bool:
+        if self._detect_curl():
+            result = self.host.run(
+                f"curl -s -o /dev/null -w '%{{http_code}}' --max-time {timeout} {shlex.quote(url)}"
+            )
+            return result.code == 0 and result.out.strip() == "200"
+        result = self.host.run(
+            "wget -q -O /dev/null -T %d %s" % (timeout, shlex.quote(url))
+        )
+        return result.code == 0
+
+    def wait_grafana_ready(self, port: int, timeout: float = 90.0, interval: float = 3.0,
+                           on_poll: Optional[Callable[[int, float], None]] = None) -> bool:
+        """轮询远端 Grafana /api/health 直至 200 或超时; 支持取消."""
+        url = "http://127.0.0.1:%d/api/health" % port
+        deadline = time.monotonic() + timeout
+        attempt = 0
+        while True:
+            if self._cancelled():
+                return False
+            attempt += 1
+            if self.probe_http_ok(url):
+                return True
+            if on_poll:
+                on_poll(attempt, timeout)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(interval, remaining))
