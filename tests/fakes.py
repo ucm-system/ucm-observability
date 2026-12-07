@@ -55,15 +55,24 @@ class FakeFile:
 
 
 class FakeExec:
-    """一次 exec_command 的返回: (stdin, stdout, stderr)."""
+    """一次 exec_command 的返回: (stdin, stdout, stderr).
+
+    保留 out/err/code 属性, 以便 handlers 场景每次重建(避免数据被消费).
+    """
 
     def __init__(self, out="", err="", code=0):
+        self.out = out
+        self.err = err
+        self.code = code
         out_b = out.encode("utf-8") if isinstance(out, str) else out
         err_b = err.encode("utf-8") if isinstance(err, str) else err
         self.channel = FakeChannel(out_b, err_b, code)
         self.stdout = FakeFile(out_b, self.channel)
         self.stderr = FakeFile(err_b, self.channel)
         self.stdin = None
+
+    def recreate(self):
+        return FakeExec(self.out, self.err, self.code)
 
 
 class FakeSFTP:
@@ -109,17 +118,23 @@ class FakeSSHClient:
     """模拟 paramiko.SSHClient.
 
     execs: FakeExec 队列, 依次返回; 空队列返回退出码 0 的空结果.
+    handlers: {命令子串: FakeExec}, 优先于队列匹配(适合同命令重复轮询场景).
     """
 
-    def __init__(self, execs=None, sftp=None, active=True):
+    def __init__(self, execs=None, sftp=None, active=True, handlers=None):
         self.execs = list(execs or [])
         self.commands = []
+        self.handlers = dict(handlers or {})
         self.sftp = sftp if sftp is not None else FakeSFTP()
         self.transport = FakeTransport(active)
         self.closed = False
 
     def exec_command(self, command, timeout=None):
         self.commands.append(command)
+        for key, item in self.handlers.items():
+            if key in command:
+                fresh = item.recreate()
+                return fresh.stdin, fresh.stdout, fresh.stderr
         item = self.execs.pop(0) if self.execs else FakeExec()
         return item.stdin, item.stdout, item.stderr
 
