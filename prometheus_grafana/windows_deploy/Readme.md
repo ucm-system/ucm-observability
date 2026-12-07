@@ -83,7 +83,7 @@ python -m PyInstaller --noconfirm --onefile --windowed --name UCMObsDeploy ^
 1. 填写远程服务器 SSH 连接信息 (主机、端口、用户名、密码)
 2. 点击 "连接测试" 确认连接正常
 3. 确认容器镜像名称与端口是否正确 (自动从 `docker-compose.yaml` 读取, 可修改)
-4. 填写 vLLM 服务地址 (每行一个, `host:port` 格式)
+4. 填写 vLLM 服务地址 (一个服务一个输入框, "+ 添加服务" 增加框; 推荐 `ip:port` 格式, 兼容 `http://ip:port` / `http://ip:port/v1` 自动归一化)
 5. (可选) 添加自定义 Grafana 面板 JSON / 预选离线镜像包
 6. 点击 "开始部署", 界面逐步显示 8 个步骤的进度与日志
    (连接 → 环境检查 → 镜像准备 → 生成配置 → 上传 → 启动 → 健康检查 → 完成)

@@ -8,7 +8,8 @@ import pytest
 import yaml
 
 from ucmobs.core.deploy import (DeployConfig, DeployEvents, DeployPipeline,
-                                Interaction, UninstallFlow, parse_targets)
+                                Interaction, UninstallFlow, normalize_target,
+                                parse_targets)
 from ucmobs.core.docker import DockerOps
 from ucmobs.core.remote import RemoteHost
 
@@ -141,6 +142,26 @@ def test_parse_targets_invalid():
         parse_targets("just-a-host")
     with pytest.raises(ValueError, match="格式不正确"):
         parse_targets("host:notaport")
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("10.0.1.9:8000", "10.0.1.9:8000"),
+    ("  10.0.1.9:8000  ", "10.0.1.9:8000"),
+    ("http://10.0.1.9:8000", "10.0.1.9:8000"),
+    ("https://10.0.1.9:8000", "10.0.1.9:8000"),
+    ("http://10.0.1.9:8000/v1", "10.0.1.9:8000"),
+    ("https://10.0.1.9:8000/metrics", "10.0.1.9:8000"),
+    ("[::1]:8000", "[::1]:8000"),
+    ("http://[::1]:8000/v1", "[::1]:8000"),
+])
+def test_normalize_target_accepts_variants(raw, expected):
+    assert normalize_target(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["", "   ", "just-a-host", "host:notaport",
+                                 "http://host", "10.0.0.5:", "http://"])
+def test_normalize_target_rejects_invalid(raw):
+    assert normalize_target(raw) is None
 
 
 # ------------------------------------------------------------ happy path

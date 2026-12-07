@@ -56,7 +56,7 @@ pythonw deploy_client.pyw     # 或双击 deploy_client.pyw
 │  镜像名与端口 (自动从模板读取, 可改)                   │
 │  部署目录 (默认 ~/ucm-observability)                  │
 │  离线镜像包预选 (可选)                                │
-│  vLLM 服务地址 (每行一个 host:port)                   │
+│  vLLM 服务地址 (一个服务一个输入框, + 添加服务)        │
 │  自定义面板 JSON 列表 (可选)                          │
 ├─ 部署进度 ───────────────────────────────────────────┤
 │  8 个步骤的状态图标 + 当前动作详情 + 总进度条           │
@@ -76,7 +76,9 @@ pythonw deploy_client.pyw     # 或双击 deploy_client.pyw
 1. 填写 SSH 连接信息 (主机 / 端口 / 用户名 / 密码);
 2. 点击 **连接测试**, 确认提示 "SSH 连接成功" 且 docker 版本正常;
 3. 确认镜像名与端口 (已自动填入 `prom/prometheus:latest` / `grafana/grafana:latest` 与 9090 / 3000, 按需修改);
-4. 在 "vLLM 服务地址" 文本框填写要监控的服务, 每行一个, 格式 `host:port` (例如 `10.0.1.9:8000`);
+4. 在 "vLLM 服务地址" 输入框填写要监控的服务, **一个服务一个输入框**, 点 "+ 添加服务" 增加框、"✕" 删除框;
+   推荐格式 `ip:port` (例如 `10.0.1.9:8000`); 也兼容 `http://ip:port` 与 `http://ip:port/v1`, 工具会自动归一化为 `ip:port`;
+   无需填写 `/metrics` 或 `/v1` —— 监控指标固定从服务的 `/metrics` 端点采集 (`/v1` 是 OpenAI API 路径, 不是指标路径);
 5. (可选) 添加自定义面板 JSON 或预选离线镜像包, 见后文;
 6. 点击 **开始部署**;
 7. 观察步骤面板与日志, 全部 8 步变绿后自动打开浏览器进入 Grafana (账号 `admin`, 密码 `admin`, 首次登录会要求改密码)。
@@ -143,10 +145,13 @@ pythonw deploy_client.pyw     # 或双击 deploy_client.pyw
 **Q: 健康检查超时 (Grafana 未就绪)?**
 查看日志里的 `docker compose logs` 输出。常见原因: 镜像架构不匹配 (x86 机器导入了 arm64 包), 或端口映射冲突。
 
+**Q: vLLM 服务地址该填什么格式?**
+推荐 `ip:port` (例 `10.0.1.9:8000`)。也兼容 `http://ip:port`、`http://ip:port/v1` 等 URL 写法, 工具会自动去掉 `http://` 前缀和路径, 归一化为 `ip:port`。不需要填 `/metrics` 或 `/v1`: 监控指标固定从 `http://<ip:port>/metrics` 采集, `/v1` 是 OpenAI 推理 API 路径, 与指标无关。输入框失焦时会即时校验, 格式错误会标红并提示。
+
 **Q: Grafana 打开了但看不到 vLLM 指标?**
 - 确认 vLLM 服务已启动且 `/metrics` 可访问;
 - vLLM 地址填写的是 **执行机视角** 可达的地址: 若 vLLM 就跑在执行机本机, 填 `host.docker.internal:8000` (容器内访问宿主机) 或宿主机内网 IP, 不要填 `127.0.0.1:8000`;
-- 部署多个 vLLM 实例时每行一个地址, 会生成多个 scrape job。
+- 部署多个 vLLM 实例时每个实例一个输入框, 会生成多个 scrape job。
 
 **Q: 想换端口/换镜像重新部署?**
 直接修改配置再点 "开始部署", 会重新生成配置并 `docker compose up -d` 重建容器, 已存在的镜像不会重新下载。
