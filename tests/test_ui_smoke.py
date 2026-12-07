@@ -1,0 +1,323 @@
+# -*- coding: utf-8 -*-
+"""UI 冒烟测试 (DT): 主窗口构建 / 步骤面板 / 配置收集 / 事件投递.
+
+在无显示环境 (如无 xvfb 的 Linux CI) 自动跳过.
+"""
+
+import ast
+import json
+import os
+import tkinter as tk
+
+import pytest
+
+tkinter = pytest.importorskip("tkinter")
+
+from ucmobs.core.deploy import DeployPipeline, StepInfo
+from ucmobs.ui import app as app_mod
+from ucmobs.ui.app import DeployApp, UiEvents
+from ucmobs.ui.steps import StepPanel
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ENTRY = os.path.join(ROOT, "prometheus_grafana", "windows_deploy", "deploy_client.pyw")
+
+VALID_DASHBOARD = {
+    "title": "冒烟面板",
+    "uid": "smoke-board",
+    "panels": [{"id": 1, "type": "timeseries", "title": "qps"}],
+}
+
+
+def _flush(app, rounds=3):
+    """处理 post() 投递的 after 回调."""
+    for _ in range(rounds):
+        app.update_idletasks()
+        app.update()
+
+
+@pytest.fixture
+def app(monkeypatch, tmp_path):
+    monkeypatch.setattr(app_mod, "CONFIG_FILE", str(tmp_path / "ucmobs.json"))
+    try:
+        application = DeployApp()
+    except tk.TclError as exc:  # 无显示环境
+        pytest.skip("无法创建 Tk 窗口 (无显示): %s" % exc)
+    yield application
+    try:
+        application.destroy()
+    except tk.TclError:
+        pass
+
+
+@pytest.fixture
+def no_dialogs(monkeypatch):
+    """拦下所有弹窗, 避免阻塞测试."""
+    calls = {"errors": [], "infos": [], "warns": []}
+
+    def _err(title, message):
+        calls["errors"].append((title, message))
+        return False
+
+    def _info(title, message):
+        calls["infos"].append((title, message))
+        return "ok"
+
+    def _warn(title, message):
+        calls["warns"].append((title, message))
+        return True
+
+    monkeypatch.setattr(app_mod.messagebox, "showerror", _err)
+    monkeypatch.setattr(app_mod.messagebox, "showinfo", _info)
+    monkeypatch.setattr(app_mod.messagebox, "showwarning", _warn)
+    return calls
+
+
+# ------------------------------------------------------------ 入口脚本
+
+
+def test_entry_script_imports_ui_main():
+    tree = ast.parse(open(ENTRY, encoding="utf-8").read())
+    imports = [n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))]
+    assert any(isinstance(n, ast.ImportFrom) and n.module == "ucmobs.ui.app"
+               for n in imports)
+    # 不再包含业务实现 (旧版 914 行单文件已拆分)
+    assert len(open(ENTRY, encoding="utf-8").read().splitlines()) < 60
+
+
+# ------------------------------------------------------------ 主窗口构建
+
+
+def test_app_constructs_with_compose_defaults(app):
+    assert app.var_img_prom.get() == "prom/prometheus:latest"
+    assert app.var_img_graf.get() == "grafana/grafana:latest"
+    assert app.var_port_prom.get() == "9090"
+    assert app.var_port_graf.get() == "3000"
+    assert app.var_deploy_dir.get() == "~/ucm-observability"
+    assert app.txt_targets.get("1.0", "end").strip() == "host.docker.internal:8000"
+
+
+def test_app_step_panel_initialized_with_8_steps(app):
+    assert list(app.step_panel._rows) == [key for key, _t in DeployPipeline.STEPS]
+    assert all(row["status"] == "pending"
+               for row in app.step_panel._rows.values())
+    assert str(app.btn_open["state"]) == "disabled"
+    assert str(app.btn_cancel["state"]) == "disabled"
+    assert str(app.btn_deploy["state"]) == "normal"
+
+
+def test_app_welcome_log_flushed(app):
+    _flush(app)
+    text = app.txt_log.get("1.0", "end")
+    assert "欢迎使用" in text
+
+
+# ------------------------------------------------------------ 步骤面板组件
+
+
+def test_step_panel_status_flow():
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("无法创建 Tk 窗口 (无显示)")
+    try:
+        panel = StepPanel(root, steps=[("a", "步骤A"), ("b", "步骤B")])
+        panel.set_step_status("a", "running", "正在工作")
+        assert panel._rows["a"]["status"] == "running"
+        assert panel.step_detail("a") == "正在工作"
+        assert panel._rows["a"]["icon"]["text"] == "●"
+
+        panel.set_step_status("a", "ok", "完成")
+        assert panel._rows["a"]["status"] == "ok"
+        assert panel._progress["value"] == 1
+
+        panel.set_step_status("b", "skip")
+        assert panel.step_detail("b") == "已跳过"
+        assert panel._rows["b"]["icon"]["text"] == "−"
+
+        panel.set_step_status("b", "error", "出错了")
+        assert panel._rows["b"]["icon"]["text"] == "✗"
+    finally:
+        root.destroy()
+
+
+def test_step_panel_detail_truncated():
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("无法创建 Tk 窗口 (无显示)")
+    try:
+        panel = StepPanel(root, steps=[("a", "A")])
+        long_text = "x" * 200
+        panel.set_step_detail("a", long_text)
+        detail = panel.step_detail("a")
+        assert detail.startswith("...")
+        assert len(detail) <= 94
+    finally:
+        root.destroy()
+
+
+def test_step_panel_reset_clears_state():
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("无法创建 Tk 窗口 (无显示)")
+    try:
+        panel = StepPanel(root, steps=[("a", "A")])
+        panel.set_step_status("a", "ok", "done")
+        panel.reset()
+        assert panel._rows["a"]["status"] == "pending"
+        assert panel._progress["value"] == 0
+    finally:
+        root.destroy()
+
+
+# ------------------------------------------------------------ 配置收集
+
+
+def test_collect_config_parses_targets(app):
+    app.var_host.set("10.0.0.5")
+    app.var_port.set("2222")
+    app.var_user.set("ops")
+    app.txt_targets.delete("1.0", "end")
+    app.txt_targets.insert("1.0", "10.0.1.9:8000\n10.0.1.10:8001\n")
+    app.var_port_prom.set("19090")
+    app.var_deploy_dir.set("~/obs")
+
+    config = app._collect_config()
+    assert config.host == "10.0.0.5"
+    assert config.port == 2222
+    assert config.username == "ops"
+    assert config.prometheus_port == 19090
+    assert config.vllm_targets == ["10.0.1.9:8000", "10.0.1.10:8001"]
+    assert config.deploy_dir == "~/obs"
+
+
+def test_collect_config_rejects_bad_target(app):
+    app.txt_targets.delete("1.0", "end")
+    app.txt_targets.insert("1.0", "not-a-target")
+    with pytest.raises(ValueError):
+        app._collect_config()
+
+
+# ------------------------------------------------------------ 自定义面板管理
+
+
+def test_add_dashboard_valid_and_dedup(app, tmp_path, no_dialogs):
+    path = tmp_path / "board.json"
+    path.write_text(json.dumps(VALID_DASHBOARD, ensure_ascii=False), encoding="utf-8")
+    app._add_dashboard(str(path))
+    app._add_dashboard(str(path))  # 重复添加被忽略
+    assert app.lst_dashboards.size() == 1
+    assert app._custom_dashboard_paths() == [os.path.normpath(str(path))]
+    assert no_dialogs["errors"] == []
+
+
+def test_add_dashboard_invalid_reports_error(app, tmp_path, no_dialogs):
+    path = tmp_path / "bad.json"
+    path.write_text("{ broken", encoding="utf-8")
+    app._add_dashboard(str(path))
+    assert app.lst_dashboards.size() == 0
+    assert no_dialogs["errors"] and "bad.json" in no_dialogs["errors"][0][1]
+    _flush(app)
+    assert "面板文件无效" in app.txt_log.get("1.0", "end")
+
+
+# ------------------------------------------------------------ 配置持久化
+
+
+def test_config_save_and_reload_roundtrip(app, tmp_path, no_dialogs):
+    cfg_path = str(tmp_path / "ucmobs.json")
+    app.var_host.set("10.2.3.4")
+    app.var_user.set("admin")
+    app.var_password.set("secret")
+    app.txt_targets.delete("1.0", "end")
+    app.txt_targets.insert("1.0", "10.9.9.9:8000")
+    app.var_deploy_dir.set("~/obs2")
+
+    app._save_config()
+    with open(cfg_path, encoding="utf-8") as fh:
+        saved = json.load(fh)
+    assert saved["host"] == "10.2.3.4"
+    assert saved["targets"] == ["10.9.9.9:8000"]
+    assert "password" not in saved  # 密码绝不落盘
+
+    # 修改界面后重新加载
+    app.var_host.set("")
+    app.var_deploy_dir.set("")
+    app._load_saved_config()
+    assert app.var_host.get() == "10.2.3.4"
+    assert app.var_deploy_dir.get() == "~/obs2"
+    assert app.txt_targets.get("1.0", "end").strip() == "10.9.9.9:8000"
+
+
+def test_config_load_restores_custom_dashboards(app, tmp_path, no_dialogs):
+    path = tmp_path / "board.json"
+    path.write_text(json.dumps(VALID_DASHBOARD, ensure_ascii=False), encoding="utf-8")
+    app._add_dashboard(str(path))
+    app._save_config()
+    app.lst_dashboards.delete(0, "end")
+    assert app.lst_dashboards.size() == 0
+
+    app._load_saved_config()
+    assert app.lst_dashboards.size() == 1
+    assert "冒烟面板" in app.lst_dashboards.get(0)
+
+
+# ------------------------------------------------------------ 事件投递
+
+
+def test_ui_events_drive_step_panel_and_log(app):
+    events = UiEvents(app)
+    step = StepInfo("connect", "连接执行机", 1, 8)
+
+    events.on_step_start(step)
+    _flush(app)
+    assert app.step_panel._rows["connect"]["status"] == "running"
+    assert "第 1/8 步: 连接执行机" in app.var_status.get()
+
+    events.on_progress(step, "正在连接 10.0.0.5:22 ...")
+    _flush(app)
+    assert app.step_panel.step_detail("connect") == "正在连接 10.0.0.5:22 ..."
+
+    events.on_step_end(step, "ok", "SSH 连接成功")
+    _flush(app)
+    assert app.step_panel._rows["connect"]["status"] == "ok"
+
+    events.on_log("测试日志输出", "ok")
+    _flush(app)
+    assert "测试日志输出" in app.txt_log.get("1.0", "end")
+
+
+def test_busy_state_toggles_buttons(app):
+    app._set_busy(True)
+    _flush(app)
+    assert str(app.btn_deploy["state"]) == "disabled"
+    assert str(app.btn_uninstall["state"]) == "disabled"
+    assert str(app.btn_connect["state"]) == "disabled"
+    assert str(app.btn_cancel["state"]) == "normal"
+
+    app._set_busy(False)
+    _flush(app)
+    assert str(app.btn_deploy["state"]) == "normal"
+    assert str(app.btn_cancel["state"]) == "disabled"
+
+
+# ------------------------------------------------------------ 打开 Grafana
+
+
+def test_open_grafana_button(monkeypatch, app):
+    opened = []
+    monkeypatch.setattr(app_mod.webbrowser, "open", lambda url: opened.append(url) or True)
+
+    app.grafana_url = "http://10.0.0.5:3000"
+    app.post(app.btn_open.config, {"state": "normal"})
+    _flush(app)
+    assert str(app.btn_open["state"]) == "normal"
+
+    app._on_open_grafana()
+    assert opened == ["http://10.0.0.5:3000"]
+
+
+def test_open_grafana_requires_url(app):
+    app.grafana_url = ""
+    assert app._on_open_grafana() is None  # 无地址时静默返回
