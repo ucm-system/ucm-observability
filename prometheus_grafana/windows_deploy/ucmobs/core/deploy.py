@@ -39,6 +39,21 @@ class DeployCancelled(RuntimeError):
     """用户取消."""
 
 
+def normalize_target(raw: str) -> Optional[str]:
+    """归一化单个 vLLM 服务地址为 host:port; 非法返回 None.
+
+    接受三种写法 (指标固定从 /metrics 采集, 路径无意义会被去掉):
+    - ip:port           (推荐, 例 10.0.1.9:8000)
+    - http://ip:port    (scheme 会被去掉)
+    - http://ip:port/v1 (路径会被去掉; /v1 是 OpenAI API 路径, 并非指标路径)
+    """
+    text = (raw or "").strip()
+    cleaned = re.sub(r"^https?://", "", text).split("/")[0].strip()
+    if TARGET_RE.match(cleaned):
+        return cleaned
+    return None
+
+
 def parse_targets(text: str) -> List[str]:
     """解析多行 vLLM 目标 (host:port), 非法行抛 ValueError."""
     targets: List[str] = []
@@ -46,10 +61,12 @@ def parse_targets(text: str) -> List[str]:
         line = raw.strip()
         if not line:
             continue
-        cleaned = re.sub(r"^https?://", "", line).split("/")[0].strip()
-        if not TARGET_RE.match(cleaned):
+        cleaned = normalize_target(line)
+        if cleaned is None:
             raise ValueError(
-                "vLLM 地址格式不正确: %r (应为 host:port, 例如 10.0.0.5:8000 或 [::1]:8000)" % raw
+                "vLLM 地址格式不正确: %r "
+                "(推荐 ip:port, 例如 10.0.0.5:8000; 也兼容 http://ip:port 或 "
+                "http://ip:port/v1, 会自动归一化)" % raw
             )
         targets.append(cleaned)
     return targets

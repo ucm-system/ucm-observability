@@ -23,7 +23,7 @@ import tkinter as tk
 
 from ..core.dashboards import validate_dashboard_file
 from ..core.deploy import (DeployConfig, DeployEvents, DeployPipeline,
-                           Interaction, UninstallFlow, parse_targets)
+                           Interaction, UninstallFlow, normalize_target)
 from ..core.docker import DockerOps
 from ..core.remote import RemoteHost
 from ..resources import compose_defaults
@@ -280,16 +280,32 @@ class DeployApp(tk.Tk):
         ttk.Label(tar_frame, textvariable=self.var_tar_graf, foreground="#666666").pack(
             side="left", padx=(4, 0))
 
-        # vLLM 目标
-        ttk.Label(cfg, text="vLLM 服务地址 (每行一个, host:port):").grid(
+        # vLLM 目标 (一个服务一个输入框, 避免用户手动换行)
+        ttk.Label(cfg, text="vLLM 服务地址 (一个服务一个输入框):").grid(
             row=4, column=0, columnspan=4, sticky="w", pady=(8, 0))
-        self.txt_targets = tk.Text(cfg, height=3, font=("Consolas", 10), wrap="none")
-        self.txt_targets.insert("1.0", "host.docker.internal:8000")
-        self.txt_targets.grid(row=5, column=0, columnspan=4, sticky="ew", padx=6, pady=3)
+        self.frm_targets = ttk.Frame(cfg)
+        self.frm_targets.grid(row=5, column=0, columnspan=4, sticky="ew", padx=6)
+        self.target_rows = []
+        self._add_target_row(self.DEFAULT_TARGET)
+
+        target_tools = ttk.Frame(cfg)
+        target_tools.grid(row=6, column=0, columnspan=4, sticky="w", padx=6, pady=(2, 0))
+        ttk.Button(target_tools, text="+ 添加服务", width=10,
+                   command=self._on_add_target).pack(side="left")
+        self.lbl_target_hint = ttk.Label(
+            target_tools,
+            text="格式: 推荐 ip:port (例 10.0.1.9:8000); 兼容 http://ip:port 与 "
+                 "http://ip:port/v1, 自动归一化",
+            foreground="#666666")
+        self.lbl_target_hint.pack(side="left", padx=(8, 0))
+        ttk.Label(cfg, text="指标固定从服务 /metrics 采集 (/v1 是 OpenAI API 路径, 无需填写); "
+                            "vLLM 与执行机同机时填 host.docker.internal:8000",
+                  foreground="#666666").grid(
+            row=7, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
 
         # 自定义面板
         dash_frame = ttk.Frame(cfg)
-        dash_frame.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        dash_frame.grid(row=8, column=0, columnspan=4, sticky="ew", pady=(6, 0))
         ttk.Label(dash_frame, text="自定义面板 JSON (可选, 部署时一并导入):").pack(side="left")
         ttk.Button(dash_frame, text="添加文件…", command=self._on_add_dashboards).pack(
             side="left", padx=(8, 0))
@@ -297,7 +313,7 @@ class DeployApp(tk.Tk):
             side="left", padx=(4, 0))
         self.lst_dashboards = tk.Listbox(cfg, height=3, selectmode=tk.EXTENDED,
                                          exportselection=False, font=("Consolas", 9))
-        self.lst_dashboards.grid(row=7, column=0, columnspan=4, sticky="ew", padx=6, pady=3)
+        self.lst_dashboards.grid(row=9, column=0, columnspan=4, sticky="ew", padx=6, pady=3)
 
         # -- 部署进度区
         progress = ttk.LabelFrame(main, text="部署进度", padding=8)
@@ -412,8 +428,7 @@ class DeployApp(tk.Tk):
         if data.get("username"):
             self.var_user.set(data["username"])
         if data.get("targets"):
-            self.txt_targets.delete("1.0", "end")
-            self.txt_targets.insert("1.0", "\n".join(data["targets"]))
+            self._set_targets(data["targets"])
         if data.get("deploy_dir"):
             self.var_deploy_dir.set(data["deploy_dir"])
         for name, var in (("prometheus_image", self.var_img_prom),
@@ -430,7 +445,7 @@ class DeployApp(tk.Tk):
             "host": self.var_host.get().strip(),
             "port": self.var_port.get().strip(),
             "username": self.var_user.get().strip(),
-            "targets": self._targets_text().splitlines(),
+            "targets": self._target_values(),
             "deploy_dir": self.var_deploy_dir.get().strip(),
             "prometheus_image": self.var_img_prom.get().strip(),
             "grafana_image": self.var_img_graf.get().strip(),
@@ -444,8 +459,71 @@ class DeployApp(tk.Tk):
         except Exception as exc:
             self.log("保存配置失败: %s" % exc, "warn")
 
-    def _targets_text(self):
-        return self.txt_targets.get("1.0", "end").strip()
+    # ------------------------------------------------------------ vLLM 服务地址行
+
+    MAX_TARGET_ROWS = 16
+    DEFAULT_TARGET = "host.docker.internal:8000"
+
+    def _add_target_row(self, value=""):
+        """追加一行服务地址输入框 (超过上限忽略), 返回该行记录."""
+        if len(self.target_rows) >= self.MAX_TARGET_ROWS:
+            self.log("最多支持 %d 个 vLLM 服务地址" % self.MAX_TARGET_ROWS, "warn")
+            return None
+        row_frame = ttk.Frame(self.frm_targets)
+        row_frame.pack(fill="x", pady=(2, 0))
+        var = tk.StringVar(value=value or "")
+        entry = tk.Entry(row_frame, textvariable=var, font=("Consolas", 10))
+        entry.pack(side="left", fill="x", expand=True)
+        ttk.Button(row_frame, text="✕", width=3,
+                   command=lambda: self._on_remove_target(row_frame)).pack(
+            side="left", padx=(4, 0))
+        record = {"frame": row_frame, "var": var, "entry": entry,
+                  "orig_bg": entry.cget("bg")}
+        entry.bind("<FocusOut>", lambda _e, r=record: self._validate_target_row(r))
+        self.target_rows.append(record)
+        return record
+
+    def _on_add_target(self):
+        if self.busy:
+            return
+        record = self._add_target_row("")
+        if record is not None:
+            record["entry"].focus_set()
+
+    def _on_remove_target(self, row_frame):
+        if self.busy:
+            return
+        if len(self.target_rows) <= 1:
+            # 只剩一行时清空内容而不是移除输入框
+            self.target_rows[0]["var"].set("")
+            self._validate_target_row(self.target_rows[0])
+            return
+        self.target_rows = [r for r in self.target_rows
+                            if r["frame"] is not row_frame]
+        row_frame.destroy()
+
+    def _validate_target_row(self, record):
+        """失焦即时校验; 非法输入标红提示."""
+        value = record["var"].get().strip()
+        if not value or normalize_target(value) is not None:
+            record["entry"].configure(bg=record["orig_bg"])
+        else:
+            record["entry"].configure(bg="#ffdddd")
+
+    def _target_values(self):
+        """收集全部非空服务地址 (已去首尾空白)."""
+        return [row["var"].get().strip() for row in self.target_rows
+                if row["var"].get().strip()]
+
+    def _set_targets(self, values):
+        """用地址列表重建输入行 (配置回填用)."""
+        for record in list(self.target_rows):
+            record["frame"].destroy()
+        self.target_rows = []
+        for value in values or []:
+            self._add_target_row(value)
+        if not self.target_rows:
+            self._add_target_row(self.DEFAULT_TARGET)
 
     def _custom_dashboard_paths(self):
         return [self.lst_dashboards.get(idx).split("  ←  ")[-1]
@@ -576,10 +654,18 @@ class DeployApp(tk.Tk):
     # ------------------------------------------------------------ 部署
 
     def _collect_config(self):
-        try:
-            targets = parse_targets(self._targets_text())
-        except ValueError as exc:
-            raise ValueError(str(exc))
+        targets = []
+        for index, value in enumerate(self._target_values(), start=1):
+            cleaned = normalize_target(value)
+            if cleaned is None:
+                for record in self.target_rows:
+                    if record["var"].get().strip() == value:
+                        record["entry"].configure(bg="#ffdddd")
+                raise ValueError(
+                    "第 %d 个 vLLM 服务地址格式不正确: %s\n"
+                    "推荐 ip:port (例 10.0.1.9:8000); 也兼容 http://ip:port 或 "
+                    "http://ip:port/v1 (自动归一化)" % (index, value))
+            targets.append(cleaned)
         return DeployConfig(
             host=self.var_host.get().strip(),
             port=int(self.var_port.get().strip() or "22"),
@@ -612,7 +698,7 @@ class DeployApp(tk.Tk):
             messagebox.showerror("缺少信息", "请填写执行机主机地址和用户名")
             return
         if not config.vllm_targets:
-            messagebox.showerror("缺少 vLLM 地址", "请至少填写一个 vLLM 服务地址 (host:port)")
+            messagebox.showerror("缺少 vLLM 地址", "请至少填写一个 vLLM 服务地址 (ip:port)")
             return
         self._save_config()
         self.cancel_event.clear()

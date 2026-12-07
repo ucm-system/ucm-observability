@@ -93,7 +93,15 @@ def test_app_constructs_with_compose_defaults(app):
     assert app.var_port_prom.get() == "9090"
     assert app.var_port_graf.get() == "3000"
     assert app.var_deploy_dir.get() == "~/ucm-observability"
-    assert app.txt_targets.get("1.0", "end").strip() == "host.docker.internal:8000"
+    assert app._target_values() == ["host.docker.internal:8000"]
+    assert len(app.target_rows) == 1
+
+
+def test_app_target_format_hint_visible(app):
+    text = app.lbl_target_hint["text"]
+    assert "ip:port" in text
+    assert "http://ip:port" in text
+    assert "/v1" in text
 
 
 def test_app_step_panel_initialized_with_8_steps(app):
@@ -114,61 +122,40 @@ def test_app_welcome_log_flushed(app):
 # ------------------------------------------------------------ 步骤面板组件
 
 
-def test_step_panel_status_flow():
-    try:
-        root = tk.Tk()
-    except tk.TclError:
-        pytest.skip("无法创建 Tk 窗口 (无显示)")
-    try:
-        panel = StepPanel(root, steps=[("a", "步骤A"), ("b", "步骤B")])
-        panel.set_step_status("a", "running", "正在工作")
-        assert panel._rows["a"]["status"] == "running"
-        assert panel.step_detail("a") == "正在工作"
-        assert panel._rows["a"]["icon"]["text"] == "●"
+def test_step_panel_status_flow(app):
+    panel = StepPanel(app, steps=[("a", "步骤A"), ("b", "步骤B")])
+    panel.set_step_status("a", "running", "正在工作")
+    assert panel._rows["a"]["status"] == "running"
+    assert panel.step_detail("a") == "正在工作"
+    assert panel._rows["a"]["icon"]["text"] == "●"
 
-        panel.set_step_status("a", "ok", "完成")
-        assert panel._rows["a"]["status"] == "ok"
-        assert panel._progress["value"] == 1
+    panel.set_step_status("a", "ok", "完成")
+    assert panel._rows["a"]["status"] == "ok"
+    assert panel._progress["value"] == 1
 
-        panel.set_step_status("b", "skip")
-        assert panel.step_detail("b") == "已跳过"
-        assert panel._rows["b"]["icon"]["text"] == "−"
+    panel.set_step_status("b", "skip")
+    assert panel.step_detail("b") == "已跳过"
+    assert panel._rows["b"]["icon"]["text"] == "−"
 
-        panel.set_step_status("b", "error", "出错了")
-        assert panel._rows["b"]["icon"]["text"] == "✗"
-    finally:
-        root.destroy()
+    panel.set_step_status("b", "error", "出错了")
+    assert panel._rows["b"]["icon"]["text"] == "✗"
 
 
-def test_step_panel_detail_truncated():
-    try:
-        root = tk.Tk()
-    except tk.TclError:
-        pytest.skip("无法创建 Tk 窗口 (无显示)")
-    try:
-        panel = StepPanel(root, steps=[("a", "A")])
-        long_text = "x" * 200
-        panel.set_step_detail("a", long_text)
-        detail = panel.step_detail("a")
-        assert detail.startswith("...")
-        assert len(detail) <= 94
-    finally:
-        root.destroy()
+def test_step_panel_detail_truncated(app):
+    panel = StepPanel(app, steps=[("a", "A")])
+    long_text = "x" * 200
+    panel.set_step_detail("a", long_text)
+    detail = panel.step_detail("a")
+    assert detail.startswith("...")
+    assert len(detail) <= 94
 
 
-def test_step_panel_reset_clears_state():
-    try:
-        root = tk.Tk()
-    except tk.TclError:
-        pytest.skip("无法创建 Tk 窗口 (无显示)")
-    try:
-        panel = StepPanel(root, steps=[("a", "A")])
-        panel.set_step_status("a", "ok", "done")
-        panel.reset()
-        assert panel._rows["a"]["status"] == "pending"
-        assert panel._progress["value"] == 0
-    finally:
-        root.destroy()
+def test_step_panel_reset_clears_state(app):
+    panel = StepPanel(app, steps=[("a", "A")])
+    panel.set_step_status("a", "ok", "done")
+    panel.reset()
+    assert panel._rows["a"]["status"] == "pending"
+    assert panel._progress["value"] == 0
 
 
 # ------------------------------------------------------------ 配置收集
@@ -178,8 +165,7 @@ def test_collect_config_parses_targets(app):
     app.var_host.set("10.0.0.5")
     app.var_port.set("2222")
     app.var_user.set("ops")
-    app.txt_targets.delete("1.0", "end")
-    app.txt_targets.insert("1.0", "10.0.1.9:8000\n10.0.1.10:8001\n")
+    app._set_targets(["10.0.1.9:8000", "10.0.1.10:8001"])
     app.var_port_prom.set("19090")
     app.var_deploy_dir.set("~/obs")
 
@@ -192,11 +178,50 @@ def test_collect_config_parses_targets(app):
     assert config.deploy_dir == "~/obs"
 
 
+def test_collect_config_accepts_url_forms(app):
+    # http://ip:port 与 http://ip:port/v1 均被接受并归一化
+    app._set_targets(["http://10.0.1.9:8000", "https://10.0.1.10:8000/v1"])
+    config = app._collect_config()
+    assert config.vllm_targets == ["10.0.1.9:8000", "10.0.1.10:8000"]
+
+
 def test_collect_config_rejects_bad_target(app):
-    app.txt_targets.delete("1.0", "end")
-    app.txt_targets.insert("1.0", "not-a-target")
-    with pytest.raises(ValueError):
+    app._set_targets(["not-a-target"])
+    with pytest.raises(ValueError, match="第 1 个"):
         app._collect_config()
+
+
+# ------------------------------------------------------------ vLLM 地址行管理
+
+
+def test_target_rows_add_and_remove(app):
+    app._on_add_target()
+    assert len(app.target_rows) == 2
+    assert app.target_rows[1]["var"].get() == ""
+    assert app._target_values() == ["host.docker.internal:8000"]  # 空行被忽略
+
+    app._on_remove_target(app.target_rows[1]["frame"])
+    assert len(app.target_rows) == 1
+
+    # 只剩一行时: 清空内容而不是移除输入框
+    app._on_remove_target(app.target_rows[0]["frame"])
+    assert len(app.target_rows) == 1
+    assert app._target_values() == []
+
+
+def test_target_rows_validation_colors_entry(app):
+    record = app.target_rows[0]
+    record["var"].set("not-a-target")
+    app._validate_target_row(record)
+    assert record["entry"]["bg"] == "#ffdddd"
+
+    record["var"].set("http://10.0.1.9:8000/v1")
+    app._validate_target_row(record)
+    assert record["entry"]["bg"] == record["orig_bg"]
+
+    record["var"].set("")
+    app._validate_target_row(record)
+    assert record["entry"]["bg"] == record["orig_bg"]
 
 
 # ------------------------------------------------------------ 自定义面板管理
@@ -230,24 +255,25 @@ def test_config_save_and_reload_roundtrip(app, tmp_path, no_dialogs):
     app.var_host.set("10.2.3.4")
     app.var_user.set("admin")
     app.var_password.set("secret")
-    app.txt_targets.delete("1.0", "end")
-    app.txt_targets.insert("1.0", "10.9.9.9:8000")
+    app._set_targets(["10.9.9.9:8000", "10.8.8.8:8000"])
     app.var_deploy_dir.set("~/obs2")
 
     app._save_config()
     with open(cfg_path, encoding="utf-8") as fh:
         saved = json.load(fh)
     assert saved["host"] == "10.2.3.4"
-    assert saved["targets"] == ["10.9.9.9:8000"]
+    assert saved["targets"] == ["10.9.9.9:8000", "10.8.8.8:8000"]
     assert "password" not in saved  # 密码绝不落盘
 
     # 修改界面后重新加载
     app.var_host.set("")
     app.var_deploy_dir.set("")
+    app._set_targets(["1.2.3.4:9999"])
     app._load_saved_config()
     assert app.var_host.get() == "10.2.3.4"
     assert app.var_deploy_dir.get() == "~/obs2"
-    assert app.txt_targets.get("1.0", "end").strip() == "10.9.9.9:8000"
+    assert app._target_values() == ["10.9.9.9:8000", "10.8.8.8:8000"]
+    assert len(app.target_rows) == 2
 
 
 def test_config_load_restores_custom_dashboards(app, tmp_path, no_dialogs):
