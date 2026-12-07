@@ -296,6 +296,31 @@ def test_home_dir_failure():
         docker.home_dir()
 
 
+DF_OUTPUT = (
+    "Filesystem 1M-blocks Used Available Use% Mounted on\n"
+    "/dev/sda1 100000 20000 80000 21% /\n"
+)
+
+
+def test_disk_free_mb_parses_df_output():
+    docker, client = make_docker(handlers={"df -Pm": FakeExec(out=DF_OUTPUT)})
+    assert docker.disk_free_mb("/root/ucm-observability") == 80000
+    assert "df -Pm /root/ucm-observability" in client.commands[0]
+
+
+def test_disk_free_mb_handles_multiline_and_garbage():
+    # 多行输出取最后一行; 无法解析返回 -1
+    docker, _ = make_docker(handlers={
+        "df -Pm": FakeExec(out=DF_OUTPUT + "tmpfs 100 1 99 1% /run\n")})
+    assert docker.disk_free_mb("/") == 99
+
+    docker, _ = make_docker(handlers={"df -Pm": FakeExec(out="weird output\n")})
+    assert docker.disk_free_mb("/data") == -1
+
+    docker, _ = make_docker(handlers={"df -Pm": FakeExec(out="")})
+    assert docker.disk_free_mb("/data") == -1
+
+
 # ------------------------------------------------------------ 端口
 
 

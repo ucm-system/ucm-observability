@@ -23,7 +23,8 @@ import tkinter as tk
 
 from ..core.dashboards import validate_dashboard_file
 from ..core.deploy import (DeployConfig, DeployEvents, DeployPipeline,
-                           Interaction, UninstallFlow, normalize_target)
+                           Interaction, UninstallFlow, format_free_mb,
+                           normalize_target, resolve_deploy_dir)
 from ..core.docker import DockerOps
 from ..core.remote import RemoteHost
 from ..resources import compose_defaults
@@ -262,12 +263,26 @@ class DeployApp(tk.Tk):
         ttk.Entry(cfg, textvariable=self.var_port_graf, width=7).grid(
             row=1, column=3, sticky="w", padx=6, pady=3)
         ttk.Label(cfg, text="部署目录:").grid(row=2, column=0, sticky="w")
-        ttk.Entry(cfg, textvariable=self.var_deploy_dir).grid(
-            row=2, column=1, sticky="ew", padx=6, pady=3)
+        self.ent_deploy_dir = ttk.Entry(cfg, textvariable=self.var_deploy_dir)
+        self.ent_deploy_dir.grid(row=2, column=1, sticky="ew", padx=6, pady=3)
+        self.ent_deploy_dir.bind("<FocusOut>",
+                                 lambda _e: self._refresh_dir_info_async())
+        self.lbl_dir_hint = ttk.Label(
+            cfg,
+            text="用途: 存放 docker-compose.yaml / prometheus.yml / 面板 JSON 与监控数据 "
+                 "(prom-data, grafana-data); 离线镜像包导入后自动删除. "
+                 "支持 ~ 与绝对路径, 建议放数据盘并预留 2GB 以上 (如 /data/ucm-observability)",
+            foreground="#666666", wraplength=680, justify="left")
+        self.lbl_dir_hint.grid(row=3, column=0, columnspan=4, sticky="w", padx=6)
+        self.var_dir_info = tk.StringVar(
+            value="连接执行机后将显示实际部署路径与磁盘剩余空间")
+        ttk.Label(cfg, textvariable=self.var_dir_info,
+                  foreground="#0a6cc9").grid(
+            row=4, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
 
         # 离线镜像包
         tar_frame = ttk.Frame(cfg)
-        tar_frame.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+        tar_frame.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(4, 0))
         self.var_tar_prom = tk.StringVar(value="")
         self.var_tar_graf = tk.StringVar(value="")
         ttk.Label(tar_frame, text="离线镜像包(可选):").pack(side="left")
@@ -279,17 +294,33 @@ class DeployApp(tk.Tk):
                    command=lambda: self._on_pick_tar("grafana")).pack(side="left", padx=(16, 0))
         ttk.Label(tar_frame, textvariable=self.var_tar_graf, foreground="#666666").pack(
             side="left", padx=(4, 0))
+        # 离线镜像包下载链接 (可直接点击打开)
+        tar_hint = ttk.Frame(cfg)
+        tar_hint.grid(row=6, column=0, columnspan=4, sticky="w", padx=6)
+        ttk.Label(tar_hint, text="离线镜像包下载地址:", foreground="#666666").pack(
+            side="left")
+        self.tar_hint_links = []
+        for name, url in (("Prometheus", IMAGE_DOWNLOAD_URLS["prometheus"]),
+                          ("Grafana", IMAGE_DOWNLOAD_URLS["grafana"])):
+            link = ttk.Label(tar_hint, text=url, foreground="#0a6cc9",
+                             cursor="hand2")
+            link.pack(side="left", padx=(8, 0))
+            link.bind("<Button-1>",
+                      lambda _e, u=url: webbrowser.open(u))
+            self.tar_hint_links.append(link)
+            ttk.Label(tar_hint, text="(%s)" % name, foreground="#666666").pack(
+                side="left", padx=(2, 0))
 
         # vLLM 目标 (一个服务一个输入框, 避免用户手动换行)
         ttk.Label(cfg, text="vLLM 服务地址 (一个服务一个输入框):").grid(
-            row=4, column=0, columnspan=4, sticky="w", pady=(8, 0))
+            row=7, column=0, columnspan=4, sticky="w", pady=(8, 0))
         self.frm_targets = ttk.Frame(cfg)
-        self.frm_targets.grid(row=5, column=0, columnspan=4, sticky="ew", padx=6)
+        self.frm_targets.grid(row=8, column=0, columnspan=4, sticky="ew", padx=6)
         self.target_rows = []
         self._add_target_row(self.DEFAULT_TARGET)
 
         target_tools = ttk.Frame(cfg)
-        target_tools.grid(row=6, column=0, columnspan=4, sticky="w", padx=6, pady=(2, 0))
+        target_tools.grid(row=9, column=0, columnspan=4, sticky="w", padx=6, pady=(2, 0))
         ttk.Button(target_tools, text="+ 添加服务", width=10,
                    command=self._on_add_target).pack(side="left")
         self.lbl_target_hint = ttk.Label(
@@ -301,11 +332,11 @@ class DeployApp(tk.Tk):
         ttk.Label(cfg, text="指标固定从服务 /metrics 采集 (/v1 是 OpenAI API 路径, 无需填写); "
                             "vLLM 与执行机同机时填 host.docker.internal:8000",
                   foreground="#666666").grid(
-            row=7, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
+            row=10, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
 
         # 自定义面板
         dash_frame = ttk.Frame(cfg)
-        dash_frame.grid(row=8, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        dash_frame.grid(row=11, column=0, columnspan=4, sticky="ew", pady=(6, 0))
         ttk.Label(dash_frame, text="自定义面板 JSON (可选, 部署时一并导入):").pack(side="left")
         ttk.Button(dash_frame, text="添加文件…", command=self._on_add_dashboards).pack(
             side="left", padx=(8, 0))
@@ -313,7 +344,7 @@ class DeployApp(tk.Tk):
             side="left", padx=(4, 0))
         self.lst_dashboards = tk.Listbox(cfg, height=3, selectmode=tk.EXTENDED,
                                          exportselection=False, font=("Consolas", 9))
-        self.lst_dashboards.grid(row=9, column=0, columnspan=4, sticky="ew", padx=6, pady=3)
+        self.lst_dashboards.grid(row=12, column=0, columnspan=4, sticky="ew", padx=6, pady=3)
 
         # -- 部署进度区
         progress = ttk.LabelFrame(main, text="部署进度", padding=8)
@@ -591,6 +622,7 @@ class DeployApp(tk.Tk):
             docker = DockerOps(self.remote, log=self.log)
             version = docker.check_docker()
             self.post(self.set_status, "已连接 %s@%s (%s)" % (user, host, version))
+            self._refresh_dir_info()
         except Exception as exc:
             self.log("连接失败: %s" % exc, "error")
             self.post(self.var_conn_state.set, "连接失败")
@@ -602,8 +634,37 @@ class DeployApp(tk.Tk):
             return
         self.remote.close()
         self.var_conn_state.set("未连接")
+        self.var_dir_info.set("连接执行机后将显示实际部署路径与磁盘剩余空间")
         self.set_status("已断开连接")
         self.log("已断开连接")
+
+    # ------------------------------------------------------------ 部署目录信息
+
+    def _refresh_dir_info_async(self):
+        """部署目录输入框失焦时, 后台刷新实际路径与磁盘剩余空间."""
+        if self.busy or not self.remote.is_connected():
+            return
+        threading.Thread(target=self._refresh_dir_info, daemon=True).start()
+
+    def _refresh_dir_info(self):
+        """解析部署目录绝对路径并查询磁盘剩余空间, 更新提示标签."""
+        try:
+            docker = DockerOps(self.remote)
+            home = docker.home_dir()
+            resolved = resolve_deploy_dir(self.var_deploy_dir.get(), home)
+            free_mb = docker.disk_free_mb(resolved)
+            if free_mb < 0:
+                self.post(self.var_dir_info.set, "将部署到: %s" % resolved)
+            elif free_mb < 2048:
+                self.post(self.var_dir_info.set,
+                          "将部署到: %s (磁盘仅剩 %s, 建议更换部署目录!)"
+                          % (resolved, format_free_mb(free_mb)))
+            else:
+                self.post(self.var_dir_info.set,
+                          "将部署到: %s (磁盘剩余 %s)"
+                          % (resolved, format_free_mb(free_mb)))
+        except Exception as exc:
+            self.post(self.var_dir_info.set, "部署目录解析失败: %s" % exc)
 
     # ------------------------------------------------------------ 离线镜像包
 
@@ -807,16 +868,13 @@ class DeployApp(tk.Tk):
 
     def _current_remote_dir(self):
         deploy_dir = self.var_deploy_dir.get().strip() or "~/ucm-observability"
-        if deploy_dir.startswith("~") or not deploy_dir.startswith("/"):
-            # 相对路径由 home 解析; 卸载前统一展开
-            try:
-                home = DockerOps(self.remote).home_dir()
-            except Exception:
-                home = ""
-            if deploy_dir.startswith("~"):
-                return home + deploy_dir[1:]
-            return (home + "/" + deploy_dir.lstrip("/")) if home else deploy_dir
-        return deploy_dir
+        if deploy_dir.startswith("/"):
+            return deploy_dir.rstrip("/") or "/"
+        try:
+            home = DockerOps(self.remote).home_dir()
+        except Exception:
+            return deploy_dir
+        return resolve_deploy_dir(deploy_dir, home)
 
     # ------------------------------------------------------------ 日志
 

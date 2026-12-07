@@ -30,6 +30,13 @@ TARGET_RE = re.compile(r"^(\[[0-9a-fA-F:]+\]|[\w.-]+):(\d+)$")
 
 MAX_IMAGE_ATTEMPTS = 3
 
+# 部署目录所在磁盘剩余空间低于该值 (MB) 时提示用户确认
+MIN_FREE_MB_WARN = 2048
+
+# Prometheus 指标保留上限 (时间与容量先到为准), 防止监控数据写满磁盘
+PROMETHEUS_RETENTION_TIME = "15d"
+PROMETHEUS_RETENTION_SIZE = "10GB"
+
 
 class DeployFailed(RuntimeError):
     """部署失败 (业务错误, 消息面向用户)."""
@@ -70,6 +77,23 @@ def parse_targets(text: str) -> List[str]:
             )
         targets.append(cleaned)
     return targets
+
+
+def resolve_deploy_dir(deploy_dir: str, home: str) -> str:
+    """把用户填写的部署目录解析为绝对路径 (~ 与相对路径基于 home)."""
+    deploy_dir = (deploy_dir or "").strip()
+    if deploy_dir.startswith("~"):
+        deploy_dir = home + deploy_dir[1:]
+    elif not deploy_dir.startswith("/"):
+        deploy_dir = home + "/" + deploy_dir
+    return deploy_dir.rstrip("/") or "/"
+
+
+def format_free_mb(free_mb: int) -> str:
+    """磁盘剩余空间展示文本 (入参单位 MB)."""
+    if free_mb >= 1024:
+        return "%.1fGB" % (free_mb / 1024.0)
+    return "%dMB" % free_mb
 
 
 # ---------------------------------------------------------------- 数据结构
@@ -295,8 +319,9 @@ class DeployPipeline:
         self.docker.check_docker()
         self.docker.ensure_compose()
         home = self.docker.home_dir()
-        self._remote_dir = self._resolve_deploy_dir(home)
+        self._remote_dir = resolve_deploy_dir(self.config.deploy_dir, home)
         self.log("部署目录: %s" % self._remote_dir)
+        free_mb = self._check_disk(step)
         ports = (self.config.prometheus_port, self.config.grafana_port)
         conflicts = self.docker.port_conflicts(ports)
         if conflicts:
@@ -316,15 +341,32 @@ class DeployPipeline:
         else:
             self._progress(step, "端口检查通过: %s 空闲"
                            % ", ".join(str(p) for p in ports))
-        return "环境就绪 (部署目录 %s)" % self._remote_dir
+        suffix = "" if free_mb is None else ", 磁盘剩余 %s" % format_free_mb(free_mb)
+        return "环境就绪 (部署目录 %s%s)" % (self._remote_dir, suffix)
 
-    def _resolve_deploy_dir(self, home: str) -> str:
-        deploy_dir = self.config.deploy_dir.strip()
-        if deploy_dir.startswith("~"):
-            deploy_dir = home + deploy_dir[1:]
-        elif not deploy_dir.startswith("/"):
-            deploy_dir = home + "/" + deploy_dir
-        return deploy_dir.rstrip("/") or "/"
+    def _check_disk(self, step: StepInfo) -> Optional[int]:
+        """部署目录所在磁盘剩余空间检查, 不足时提示确认; 返回剩余 MB (未知返回 None)."""
+        free_mb = self.docker.disk_free_mb(self._remote_dir)
+        if free_mb < 0:
+            self.log("无法获取磁盘剩余空间 (df), 跳过空间检查", "warn")
+            return None
+        self.log("部署目录所在磁盘剩余 %s" % format_free_mb(free_mb))
+        if free_mb < MIN_FREE_MB_WARN:
+            ok = self.interaction.confirm(
+                "磁盘空间不足",
+                "部署目录 %s 所在磁盘仅剩 %s.\n"
+                "监控数据将写入该目录 (Prometheus 指标保留上限 %s 或 %s, "
+                "Grafana 数据占用很小).\n是否仍要继续部署?"
+                % (self._remote_dir, format_free_mb(free_mb),
+                   PROMETHEUS_RETENTION_TIME, PROMETHEUS_RETENTION_SIZE),
+            )
+            if not ok:
+                raise DeployFailed(
+                    "磁盘空间不足: 剩余 %s, 建议更换部署目录或清理磁盘"
+                    % format_free_mb(free_mb)
+                )
+            self.log("用户选择继续 (磁盘剩余 %s)" % format_free_mb(free_mb), "warn")
+        return free_mb
 
     def _step_images(self, step: StepInfo) -> str:
         summary = []
@@ -447,6 +489,14 @@ class DeployPipeline:
             "prometheus": "%d:9090" % int(self.config.prometheus_port),
             "grafana": "%d:3000" % int(self.config.grafana_port),
         }
+        # 显式给出启动参数并限制指标保留, 防止监控数据无限增长写满磁盘
+        prometheus_command = [
+            "--config.file=/etc/prometheus/prometheus.yml",
+            "--storage.tsdb.path=/prometheus",
+            "--storage.tsdb.retention.time=%s" % PROMETHEUS_RETENTION_TIME,
+            "--storage.tsdb.retention.size=%s" % PROMETHEUS_RETENTION_SIZE,
+            "--web.enable-lifecycle",
+        ]
         for svc, image in self._images.items():
             service = services.get(svc)
             if service is None:
@@ -455,6 +505,8 @@ class DeployPipeline:
                 service["image"] = image
             service["ports"] = [ports[svc]]
             service["restart"] = "unless-stopped"
+            if svc == "prometheus":
+                service["command"] = list(prometheus_command)
             volumes = service.setdefault("volumes", [])
             if persistence[svc] not in volumes:
                 volumes.append(persistence[svc])

@@ -14,9 +14,12 @@ import pytest
 tkinter = pytest.importorskip("tkinter")
 
 from ucmobs.core.deploy import DeployPipeline, StepInfo
+from ucmobs.core.remote import RemoteHost
 from ucmobs.ui import app as app_mod
 from ucmobs.ui.app import DeployApp, UiEvents
 from ucmobs.ui.steps import StepPanel
+
+from fakes import FakeExec, FakeSSHClient
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENTRY = os.path.join(ROOT, "prometheus_grafana", "windows_deploy", "deploy_client.pyw")
@@ -38,10 +41,14 @@ def _flush(app, rounds=3):
 @pytest.fixture
 def app(monkeypatch, tmp_path):
     monkeypatch.setattr(app_mod, "CONFIG_FILE", str(tmp_path / "ucmobs.json"))
-    try:
-        application = DeployApp()
-    except tk.TclError as exc:  # 无显示环境
-        pytest.skip("无法创建 Tk 窗口 (无显示): %s" % exc)
+    application = None
+    for attempt in range(2):
+        try:
+            application = DeployApp()
+            break
+        except tk.TclError as exc:
+            if attempt:  # 重试一次仍失败: 视为无显示环境, 跳过
+                pytest.skip("无法创建 Tk 窗口 (无显示): %s" % exc)
     yield application
     try:
         application.destroy()
@@ -95,6 +102,9 @@ def test_app_constructs_with_compose_defaults(app):
     assert app.var_deploy_dir.get() == "~/ucm-observability"
     assert app._target_values() == ["host.docker.internal:8000"]
     assert len(app.target_rows) == 1
+    # 部署目录: 用途提示 + 连接后解析信息占位
+    assert "监控数据" in app.lbl_dir_hint["text"]
+    assert "实际部署路径" in app.var_dir_info.get()
 
 
 def test_app_target_format_hint_visible(app):
@@ -289,6 +299,64 @@ def test_config_load_restores_custom_dashboards(app, tmp_path, no_dialogs):
     assert "冒烟面板" in app.lst_dashboards.get(0)
 
 
+# ------------------------------------------------------------ 部署目录信息
+
+
+def _fake_remote(handlers):
+    client = FakeSSHClient(handlers=handlers)
+    remote = RemoteHost(client_factory=lambda *args: client)
+    remote.connect("10.0.0.5", 22, "root", "pw")
+    return remote, client
+
+
+def test_dir_info_refresh_shows_resolved_path_and_free_space(app):
+    remote, _ = _fake_remote({
+        "echo $HOME": FakeExec(out="/root\n"),
+        "df -Pm": FakeExec(out="Filesystem 1M-blocks Used Available Use% "
+                                "Mounted on\n/dev/sda1 100000 20000 80000 21% /\n"),
+    })
+    app.remote = remote
+    app._refresh_dir_info()
+    _flush(app)
+    info = app.var_dir_info.get()
+    assert "/root/ucm-observability" in info
+    assert "磁盘剩余" in info
+    assert "78.1GB" in info
+
+
+def test_dir_info_refresh_warns_on_low_disk(app):
+    remote, _ = _fake_remote({
+        "echo $HOME": FakeExec(out="/root\n"),
+        "df -Pm": FakeExec(out="Filesystem 1M-blocks Used Available Use% "
+                                "Mounted on\n/dev/sda1 100000 99000 1000 99% /\n"),
+    })
+    app.remote = remote
+    app._refresh_dir_info()
+    _flush(app)
+    info = app.var_dir_info.get()
+    assert "/root/ucm-observability" in info
+    assert "建议更换部署目录" in info
+
+
+def test_current_remote_dir_resolution(app):
+    remote, _ = _fake_remote({"echo $HOME": FakeExec(out="/root\n")})
+    app.remote = remote
+    app.var_deploy_dir.set("~/obs")
+    assert app._current_remote_dir() == "/root/obs"
+    app.var_deploy_dir.set("obs")
+    assert app._current_remote_dir() == "/root/obs"
+    app.var_deploy_dir.set("/data/obs")
+    assert app._current_remote_dir() == "/data/obs"  # 绝对路径无需 SSH
+
+
+def test_dir_info_refresh_handles_failure(app):
+    remote, _ = _fake_remote({"echo $HOME": FakeExec(code=1, err="boom")})
+    app.remote = remote
+    app._refresh_dir_info()
+    _flush(app)
+    assert "解析失败" in app.var_dir_info.get()
+
+
 # ------------------------------------------------------------ 事件投递
 
 
@@ -328,13 +396,30 @@ def test_busy_state_toggles_buttons(app):
     assert str(app.btn_cancel["state"]) == "disabled"
 
 
+# ------------------------------------------------------------ 离线镜像包下载链接
+
+
+def test_tar_download_links_visible_and_clickable(monkeypatch, app):
+    texts = [label["text"] for label in app.tar_hint_links]
+    assert len(texts) == 2
+    assert all(text.startswith("https://") for text in texts)
+    assert any("Prometheus" not in text for text in texts)  # 链接文本本身不含服务名
+
+    opened = []
+    monkeypatch.setattr(app_mod.webbrowser, "open",
+                        lambda url: opened.append(url) or True)
+    for label in app.tar_hint_links:
+        label.event_generate("<Button-1>")
+    _flush(app)
+    assert sorted(opened) == sorted(texts)
+
+
 # ------------------------------------------------------------ 打开 Grafana
 
 
 def test_open_grafana_button(monkeypatch, app):
     opened = []
     monkeypatch.setattr(app_mod.webbrowser, "open", lambda url: opened.append(url) or True)
-
     app.grafana_url = "http://10.0.0.5:3000"
     app.post(app.btn_open.config, {"state": "normal"})
     _flush(app)
