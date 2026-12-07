@@ -3,7 +3,7 @@
 - 测试日期: 2026-12-07
 - 分支/提交: `feat/grafana-auto-deploy` (见提交历史)
 - 测试环境: Windows 11 / Python 3.11.13 / pytest 8.x (paramiko, PyYAML 已安装)
-- 结论: **135 个用例全部通过 (135 passed)**, 覆盖 6 个测试模块, 无跳过 (有显示环境)
+- 结论: **173 个用例全部通过 (173 passed)**, 覆盖 6 个测试模块, 无跳过 (有显示环境)
 
 ## 1. 测试对象
 
@@ -31,12 +31,12 @@
 | 测试文件 | 用例数 | 结果 |
 |----------|-------:|------|
 | `tests/test_remote.py` | 17 | 全部通过 |
-| `tests/test_docker.py` | 48 | 全部通过 |
+| `tests/test_docker.py` | 50 | 全部通过 |
 | `tests/test_dashboards.py` | 21 | 全部通过 |
-| `tests/test_deploy.py` | 26 | 全部通过 |
+| `tests/test_deploy.py` | 53 | 全部通过 |
 | `tests/test_resources.py` | 6 | 全部通过 |
-| `tests/test_ui_smoke.py` | 17 | 全部通过 |
-| **合计** | **135** | **135 passed** |
+| `tests/test_ui_smoke.py` | 26 | 全部通过 |
+| **合计** | **173** | **173 passed** |
 
 复现命令 (仓库根目录):
 
@@ -52,33 +52,36 @@ CI 同样用例矩阵在 `windows-latest` 与 `ubuntu-latest`(xvfb) 上执行 (`
 ### 4.1 remote (17)
 连接成功/失败与复用、`is_connected`、命令执行 stdout/stderr/退出码合并、流式输出按 `\n`/`\r` 切分与末尾不完整行、SFTP 目录上传(递归/单文件/进度回调/路径拼接)、错误传播。
 
-### 4.2 docker (48)
+### 4.2 docker (50)
 - 版本/compose v2/v1 探测, 缺失 docker 报错;
 - 镜像: 存在性/ID 查询、tag 归一化 (`grafana/grafana` → `:latest`)、pull 流式输出、离线 tar 上传+load、包内镜像名与所需不一致时按 ID 重打标签;
 - compose: up/ps/down/logs 流式, `ps` 状态解析 (Up/Exited/Restarting);
 - 目录创建/删除, `$HOME` 解析;
+- 磁盘: `disk_free_mb` 解析 `df -Pm` 输出 (多行取末行、乱码/空输出返回 -1);
 - 端口: `ss`/`netstat` 双探测、docker 已发布端口豁免 (自身容器占用不算冲突)、冲突列表;
 - 健康: curl/wget 双探测 (`%{http_code}`)、Grafana `/api/health` 轮询超时与成功、取消感知。
 
 ### 4.3 dashboards (21)
 5 个内置真实面板全部可加载且有 title; Grafana 导出包装解包; UTF-8 BOM 容忍; 非法 JSON/缺 title/非对象根/不可读文件的错误; 收集: 内置排序、自定义追加、同 uid 覆盖(更新语义+警告)、文件名冲突加序号、非法字符清洗、自定义文件缺失报错; 写出往返一致。
 
-### 4.4 deploy (26)
+### 4.4 deploy (53)
 - happy path: 8 步全绿、步骤顺序、上传文件清单完整 (9 个远端文件)、日志含步骤头与汇总、事件顺序;
-- 暂存产物: `prometheus.yml` 生成多 job (vllm / vllm-2)、compose 改写镜像/端口/持久化卷/重启策略;
+- 暂存产物: `prometheus.yml` 生成多 job (vllm / vllm-2)、compose 改写镜像/端口/持久化卷/重启策略/**prometheus 指标保留上限 (15d/10GB 启动参数)**;
 - 自定义面板上传与计数;
 - 校验失败返回结果对象 (不抛异常);
 - 失败路径: SSH 失败后续步骤 skip、docker 缺失、端口冲突拒绝/接受、compose up 失败附日志、容器未运行、Grafana 超时;
+- **磁盘空间检查: env 步骤 df 检查并汇报剩余、不足 2GB 弹窗确认 (拒绝终止/同意继续)、df 不可用告警跳过**;
 - 镜像策略: pull 失败→tar 回退 (两个服务)、用户终止、预选离线包全自动导入 (无交互)、pull 成功路径;
 - 取消: 开始前取消标记 cancelled;
 - 卸载: 停止+删数据 / 目录不存在幂等 / down 失败跳过清理 / 保留数据;
-- `parse_targets`: 基本格式/URL 前缀/IPv6/非法输入。
+- `parse_targets`/`normalize_target`: 基本格式/URL 前缀与路径剥离/IPv6/空白容忍/非法输入;
+- `resolve_deploy_dir`: `~`/相对/绝对/尾斜杠/空串各写法; `format_free_mb` MB/GB 换算。
 
 ### 4.5 resources (6)
 资源目录指向 `prometheus_grafana/`、4 个资源文件存在、compose 双服务、默认镜像与端口 (9090/3000)、prometheus 模板 global/scrape_interval、`_host_port` 各写法。
 
-### 4.6 ui_smoke (17)
-入口脚本仅做导入 (不含业务实现); 主窗口构建 + compose 默认值回填 + 8 步面板初始状态; StepPanel 状态流转 (图标/详情/进度条/截断/重置); `_collect_config` 目标解析与非法拒绝; 自定义面板添加/去重/无效提示; 配置保存与重载往返 (**密码不落盘**); UiEvents → 控件线程投递; busy 按钮状态切换; 打开 Grafana 按钮启用与调用。
+### 4.6 ui_smoke (26)
+入口脚本仅做导入 (不含业务实现); 主窗口构建 + compose 默认值回填 + 8 步面板初始状态 + 部署目录用途提示占位; StepPanel 状态流转 (图标/详情/进度条/截断/重置); vLLM 地址行管理 (增/删/末行清空/失焦标红校验/URL 归一化/格式提示标签); 部署目录信息刷新 (解析路径+磁盘剩余、低盘告警、失败提示、`_current_remote_dir` 各写法); 离线镜像包下载链接可见且点击可打开; `_collect_config` 目标解析与非法拒绝 (含第 N 个定位); 自定义面板添加/去重/无效提示; 配置保存与重载往返 (**密码不落盘**); UiEvents → 控件线程投递; busy 按钮状态切换; 打开 Grafana 按钮启用与调用。
 
 ## 5. 已知限制
 
@@ -88,4 +91,4 @@ CI 同样用例矩阵在 `windows-latest` 与 `ubuntu-latest`(xvfb) 上执行 (`
 
 ## 6. 结论
 
-6 个模块 135 个 DT 用例全部通过; 核心部署逻辑 (远程执行、docker 操作、面板处理、8 步流水线、失败与取消路径) 均有确定性自动化覆盖, 满足合入与发布要求。
+6 个模块 173 个 DT 用例全部通过; 核心部署逻辑 (远程执行、docker 操作、面板处理、8 步流水线、失败与取消路径、磁盘空间防护与数据保留上限) 均有确定性自动化覆盖, 满足合入与发布要求。
