@@ -83,6 +83,27 @@ def merge_output(out, err):
     return out or err
 
 
+def error_excerpt(out, err, limit=500):
+    """从命令输出中提取最能说明失败原因的片段。
+
+    用于异常消息 (而不是只提示"详见日志"): 优先取包含错误关键词的行,
+    没有则退回最后几行; 输出为空返回空串。
+    """
+    lines = [l.strip() for l in merge_output(out, err).splitlines() if l.strip()]
+    if not lines:
+        return ""
+    keywords = ("error", "failed", "failure", "timeout", "timed out", "denied",
+                "not found", "no such", "cannot", "unauthorized", "refused",
+                "unreachable", "invalid", "conflict")
+    picked = [l for l in lines if any(k in l.lower() for k in keywords)]
+    if not picked:
+        picked = lines
+    text = " | ".join(picked[-4:])
+    if len(text) > limit:
+        text = "..." + text[-limit:]
+    return text
+
+
 class RemoteHost:
     def __init__(self):
         self.client = None
@@ -188,6 +209,8 @@ class DeployApp(tk.Tk):
         self._connecting = False
         self._deps_ready = False
         self.deployments = {}
+        # 预选的离线镜像包 {服务: 本地文件路径}, 部署时自动上传导入
+        self._offline_tar = {"prometheus": None, "grafana": None}
 
         self._build_ui()
         self._load_images_from_compose()
@@ -290,6 +313,23 @@ class DeployApp(tk.Tk):
             text="镜像名称自动读取自 docker-compose.yaml，一般无需修改；仅当服务器上镜像名称不同或需指定版本时才修改。",
             foreground="#777",
         ).grid(row=3, column=0, columnspan=5, sticky="w", pady=(4, 0))
+
+        # 离线镜像包预选: 服务器无法连外网 (docker pull 会失败) 时,
+        # 部署前主动提供本地镜像包, 部署时自动上传导入, 无需中途弹窗选择
+        ttk.Label(frm2, text="离线镜像包:").grid(row=4, column=0, sticky="w")
+        tar_frm = ttk.Frame(frm2)
+        tar_frm.grid(row=4, column=1, columnspan=4, sticky="ew")
+        self.var_tar_prom = tk.StringVar(value="未选择")
+        self.var_tar_graf = tk.StringVar(value="未选择")
+        self.lbl_tar_prom = ttk.Label(tar_frm, textvariable=self.var_tar_prom, foreground="#777")
+        self.lbl_tar_graf = ttk.Label(tar_frm, textvariable=self.var_tar_graf, foreground="#777")
+        ttk.Button(tar_frm, text="Prometheus 包...",
+                   command=lambda: self.on_pick_offline_tar("prometheus")).pack(side="left")
+        self.lbl_tar_prom.pack(side="left", padx=(4, 12))
+        ttk.Button(tar_frm, text="Grafana 包...",
+                   command=lambda: self.on_pick_offline_tar("grafana")).pack(side="left")
+        self.lbl_tar_graf.pack(side="left", padx=(4, 12))
+        ttk.Button(tar_frm, text="清除", command=self.on_clear_offline_tars).pack(side="left")
 
         # vLLM targets
         frm3 = ttk.LabelFrame(main, text="vLLM \u670d\u52a1\u5730\u5740 (\u6bcf\u884c\u4e00\u4e2a, \u683c\u5f0f host:port)", padding=8)
@@ -753,6 +793,49 @@ class DeployApp(tk.Tk):
         self.txt_log.delete("1.0", "end")
         self.txt_log.config(state="disabled")
 
+    # ---- 预选离线镜像包 ------------------------------------------------------
+
+    def on_pick_offline_tar(self, svc):
+        """预选服务 [svc] 的本地镜像包: 选择时立即校验包内容并详细报错。"""
+        path = filedialog.askopenfilename(
+            title=f"选择 {svc} 镜像包",
+            filetypes=[("镜像包 (*.tar *.tar.gz *.tgz)", "*.tar *.tar.gz *.tgz"),
+                       ("所有文件 (*.*)", "*.*")],
+        )
+        if not path:
+            return
+        ok, detail, tags, _image_id = self._inspect_image_tar(path)
+        if not ok:
+            self._offline_tar[svc] = None
+            self._set_offline_tar_label(svc, "无效镜像包 (原因见日志)", bad=True)
+            self.log(f"镜像包无效 [{svc}]: {path}", "error")
+            self.log(f"  原因: {detail}", "error")
+            messagebox.showerror(f"镜像包无效 ({svc})", detail)
+            return
+        self._offline_tar[svc] = path
+        expected = self._normalize_image(
+            self.var_img_prom.get() if svc == "prometheus" else self.var_img_graf.get()
+        )
+        shown = os.path.basename(path)
+        if expected in tags:
+            self._set_offline_tar_label(svc, f"{shown} (含 {expected} ✓)")
+        else:
+            self._set_offline_tar_label(
+                svc, f"{shown} (含 {', '.join(tags[:3])}, 部署时自动 tag 为 {expected})")
+        self.log(f"已预选 {svc} 镜像包: {path} (包含镜像: {', '.join(tags)})", "ok")
+
+    def on_clear_offline_tars(self):
+        self._offline_tar = {"prometheus": None, "grafana": None}
+        self._set_offline_tar_label("prometheus", "未选择")
+        self._set_offline_tar_label("grafana", "未选择")
+        self.log("已清除预选的离线镜像包", "info")
+
+    def _set_offline_tar_label(self, svc, text, bad=False):
+        lbl = self.lbl_tar_prom if svc == "prometheus" else self.lbl_tar_graf
+        var = self.var_tar_prom if svc == "prometheus" else self.var_tar_graf
+        var.set(text)
+        lbl.config(foreground="#c62828" if bad else "#777")
+
     # ---- Existing deployments detection / management ----------------------
 
     def on_detect_deployments(self):
@@ -870,7 +953,8 @@ class DeployApp(tk.Tk):
                     if merged:
                         self.log(merged)
                     if code != 0:
-                        raise RuntimeError(f"移除容器 {d['name']} 失败")
+                        raise RuntimeError(
+                            f"移除容器 {d['name']} 失败: {error_excerpt(out, err) or '详见日志'}")
                     self.log(f"已移除容器 {d['name']}", "ok")
             else:
                 code, out, err = self.remote.run(f"docker rm -f {shlex.quote(d['name'])}", timeout=120)
@@ -878,7 +962,8 @@ class DeployApp(tk.Tk):
                 if merged:
                     self.log(merged)
                 if code != 0:
-                    raise RuntimeError(f"移除容器 {d['name']} 失败")
+                    raise RuntimeError(
+                        f"移除容器 {d['name']} 失败: {error_excerpt(out, err) or '详见日志'}")
                 self.log(f"已移除容器 {d['name']}", "ok")
             self.notify("卸载完成", f"{d['name']} 已停止并移除")
         except Exception as e:
@@ -1082,14 +1167,46 @@ class DeployApp(tk.Tk):
             code, out, err = self.remote.run(cmd)
             if code == 0 and out.strip():
                 self.log(f"镜像存在: {image}  (服务: {svc})", "ok")
+                # 用户在服务器已有镜像时仍预选了包: 比较镜像内容 (image ID),
+                # 一致 -> 不传包, 直接使用服务器上的镜像; 不一致 -> 导入预选包
+                pkg = self._offline_tar.get(svc)
+                if pkg and not os.path.isfile(pkg):
+                    self.log(f"预选镜像包已不存在, 忽略: {pkg}", "warn")
+                    pkg = None
+                if pkg:
+                    ok, detail = self._sync_preselected_package(svc, self._normalize_image(image), pkg)
+                    if not ok:
+                        raise RuntimeError(f"服务 [{svc}] 预选镜像包导入失败: {detail}")
             else:
                 self.log(f"镜像不存在: {image}  (服务: {svc})", "warn")
                 if code != 0 and err.strip():
                     self.log(f"docker images 命令告警: {err.strip()[:300]}", "warn")
                 missing.append((svc, image))
         if missing:
-            self.log("部分镜像不存在，尝试在服务器上搜索相近镜像 ...", "info")
+            need_search = [
+                s for s, _i in missing
+                if not (self._offline_tar.get(s) and os.path.isfile(self._offline_tar[s]))
+            ]
+            if need_search:
+                self.log("部分镜像不存在，尝试在服务器上搜索相近镜像 ...", "info")
+            else:
+                self.log("部分镜像不存在, 将使用预选的本地镜像包自动导入 ...", "info")
         for svc, image in missing:
+            # 优先使用界面预选的本地镜像包 (服务器无法连外网时的主路径):
+            # 自动上传 + docker load 导入, 全程无弹窗打断
+            pre_tar = self._offline_tar.get(svc)
+            if pre_tar and not os.path.isfile(pre_tar):
+                self.log(f"预选镜像包已不存在, 忽略: {pre_tar}", "warn")
+                pre_tar = None
+            if pre_tar:
+                self.log(
+                    f"服务 [{svc}] 镜像不存在, 使用预选本地镜像包导入: {os.path.basename(pre_tar)}",
+                    "info",
+                )
+                ok, detail = self._load_image_from_tar(svc, self._normalize_image(image), tar_path=pre_tar)
+                if not ok:
+                    raise RuntimeError(f"服务 [{svc}] 镜像导入失败: {detail}")
+                continue
             keyword = "prometheus" if "prom" in svc.lower() else svc.lower()
             cmd2 = f"docker images --format '{{{{.Repository}}}}:{{{{.Tag}}}}' | grep -i {shlex.quote(keyword)}"
             code2, out2, _err2 = self.remote.run(cmd2)
@@ -1135,8 +1252,9 @@ class DeployApp(tk.Tk):
                     else:
                         self.var_img_graf.set(new.strip())
             elif action == opt_tar:
-                if not self._load_image_from_tar(svc, self._normalize_image(image)):
-                    raise RuntimeError(f"服务 [{svc}] 镜像导入失败，部署中止")
+                ok, detail = self._load_image_from_tar(svc, self._normalize_image(image))
+                if not ok:
+                    raise RuntimeError(f"服务 [{svc}] 镜像导入失败: {detail}")
             else:
                 raise RuntimeError("用户取消部署")
 
@@ -1187,7 +1305,20 @@ class DeployApp(tk.Tk):
                 _, lout, lerr = self.remote.run(f"cd {qdir} && {self.remote.compose_cmd} logs --tail=200", timeout=120)
                 self.log("===== docker compose \u5931\u8d25\u65e5\u5fd7 =====", "error")
                 self.log(merge_output(lout, lerr), "error")
-                raise RuntimeError("docker compose up \u5931\u8d25, \u8be6\u89c1\u65e5\u5fd7")
+                # 失败原因直接写进异常消息, 不再只提示"详见日志";
+                # 拉取镜像超时/被拒时, 额外给出离线镜像包建议
+                reason = error_excerpt(out, err) or error_excerpt(lout, lerr)
+                if reason:
+                    detail = f"docker compose up 失败: {reason}"
+                else:
+                    detail = "docker compose up 失败, 详见日志"
+                low = merge_output(out, err).lower()
+                if any(k in low for k in (
+                        "i/o timeout", "context deadline exceeded", "registry",
+                        "unauthorized", "toomanyrequests")):
+                    detail += ("\n原因: 服务器无法连接镜像仓库 (Docker Hub)。"
+                               "\n建议: 在界面预选本地镜像包后重新部署, 程序会自动上传导入。")
+                raise RuntimeError(detail)
 
             # 10. Verify
             code, out, err = self.remote.run(f"cd {qdir} && {self.remote.compose_cmd} ps", timeout=60)
@@ -1198,7 +1329,10 @@ class DeployApp(tk.Tk):
                 _, lout, lerr = self.remote.run(f"cd {qdir} && {self.remote.compose_cmd} logs --tail=200", timeout=120)
                 self.log("===== \u5bb9\u5668\u672a\u6b63\u5e38\u542f\u52a8 =====", "error")
                 self.log(merge_output(lout, lerr), "error")
-                raise RuntimeError("\u5bb9\u5668\u672a\u80fd\u6b63\u5e38\u542f\u52a8")
+                reason = error_excerpt(lout, lerr)
+                if reason:
+                    raise RuntimeError(f"容器未能正常启动: {reason}")
+                raise RuntimeError("容器未能正常启动, 详见上方 compose 日志")
 
             # 11. Done
             url = f"http://{host}:{grafana_port}"
@@ -1296,17 +1430,233 @@ class DeployApp(tk.Tk):
             return True
         return False
 
-    def _load_image_from_tar(self, svc, required_image):
-        tar_path = self.ask_openfile(
-            "选择镜像包",
-            f"请选择服务 [{svc}] 需要的镜像包文件 (.tar / .tar.gz):\n"
-            f"可从以下地址下载:\n  - {IMAGE_DOWNLOAD_URLS.get(svc, IMAGE_DOWNLOAD_URLS['grafana'])}",
-            # tkinter filedialog 的多个通配符必须用空格分隔, 分号会导致过滤器失效
-            [("镜像包 (*.tar *.tar.gz *.tgz)", "*.tar *.tar.gz *.tgz"), ("所有文件 (*.*)", "*.*")],
-        )
-        if not tar_path:
-            self.log("未选择镜像包", "warn")
-            return False
+    @staticmethod
+    def _inspect_image_tar(path):
+        """校验本地镜像包并读取包内镜像信息。
+
+        返回 (ok, detail, tags, image_id):
+        - ok=False 时 detail 为可直接展示给用户的具体原因;
+        - tags 为包内 RepoTags 列表;
+        - image_id 为包内镜像的 config 摘要 (与 docker inspect .Id 同源),
+          可与服务器上的镜像 ID 比较内容是否一致; 无法读取时为 None。
+        在上传前执行, 坏包立刻被发现, 避免白传几百 MB 才报错。
+        """
+        try:
+            import tarfile
+        except ImportError:
+            return False, "当前 Python 环境缺少 tarfile 模块, 无法校验镜像包", [], None
+        try:
+            with tarfile.open(path, "r:*") as tf:
+                names = tf.getnames()
+                member = next((n for n in names if os.path.basename(n) == "manifest.json"), None)
+                if not member:
+                    top = ", ".join(os.path.basename(n) for n in names[:5]) or "(空归档)"
+                    return False, (
+                        f"不是 docker save 导出的镜像包: 未找到 manifest.json "
+                        f"(包内条目: {top} 共 {len(names)} 项)"
+                    ), [], None
+                raw = tf.extractfile(member).read()
+        except tarfile.ReadError as e:
+            return False, f"文件不是有效的 tar / tar.gz / tgz 归档: {e}", [], None
+        except (OSError, EOFError) as e:
+            return False, f"读取镜像包文件失败: {e}", [], None
+        try:
+            manifest = json.loads(raw.decode("utf-8", "replace"))
+            tags = []
+            image_id = None
+            for idx, item in enumerate(manifest):
+                item = item or {}
+                tags.extend(t for t in (item.get("RepoTags") or []) if t and t != "<none>:<none>")
+                if idx == 0:
+                    cfg = str(item.get("Config") or "")
+                    if cfg:
+                        base = cfg[:-5] if cfg.endswith(".json") else cfg
+                        image_id = "sha256:" + base.lower()
+        except (ValueError, TypeError, AttributeError) as e:
+            return False, f"manifest.json 内容异常, 不是有效的镜像清单: {e}", [], None
+        if not tags:
+            return False, "镜像包内没有带名称的镜像 (RepoTags 为空, 请用 docker save <镜像名:tag> 重新导出)", [], None
+        return True, "", tags, image_id
+
+    @staticmethod
+    def _verify_layer_digests(path):
+        """逐层校验镜像包数据完整性 (与 docker load 的 diffID 校验一致).
+
+        docker load 导入时会重新计算每层数据的 sha256 摘要, 并与镜像配置文件中的
+        rootfs.diff_ids 比对, 不一致即报 invalid diffID 并失败 —— 几乎总是镜像包
+        本身损坏 (常见于下载不完整). 上传前在本地做同样的校验, 可在浪费几百 MB
+        甚至 1GB 传输之前发现坏包. 返回 (ok, detail).
+        """
+        import gzip
+        import hashlib
+        import tarfile
+        import zlib
+
+        class _Peeked:
+            """把已预读的头部字节拼回流前面, 供 gzip 解压使用."""
+            def __init__(self, stream, head):
+                self._s = stream
+                self._head = head
+            def read(self, n=-1):
+                if not self._head:
+                    return self._s.read(n)
+                if n is None or n < 0:
+                    data = self._head + self._s.read()
+                    self._head = b""
+                    return data
+                data, self._head = self._head[:n], self._head[n:]
+                if len(data) < n:
+                    data += self._s.read(n - len(data))
+                return data
+
+        try:
+            tf = tarfile.open(path, "r:*")
+        except tarfile.ReadError as e:
+            return False, f"文件不是有效的 tar 归档: {e}"
+        except (OSError, EOFError) as e:
+            return False, f"读取镜像包文件失败: {e}"
+        with tf:
+            names = tf.getnames()
+            m_member = next((n for n in names if os.path.basename(n) == "manifest.json"), None)
+            if not m_member:
+                return False, "未找到 manifest.json, 无法校验镜像层"
+            try:
+                manifest = json.loads(tf.extractfile(m_member).read().decode("utf-8", "replace"))
+                entry = (manifest or [{}])[0] or {}
+                cfg_name = str(entry.get("Config") or "")
+                layers = [str(x) for x in (entry.get("Layers") or [])]
+            except (ValueError, TypeError, OSError, EOFError) as e:
+                return False, f"读取镜像包清单失败: {e}"
+            if not cfg_name:
+                return False, "manifest.json 缺少 Config 字段 (不是 docker save 导出的镜像包)"
+            c_member = next(
+                (n for n in names if n == cfg_name or os.path.basename(n) == os.path.basename(cfg_name)),
+                None,
+            )
+            if not c_member:
+                return False, f"未找到镜像配置文件: {cfg_name}"
+            try:
+                cfg = json.loads(tf.extractfile(c_member).read().decode("utf-8", "replace")) or {}
+                diff_ids = [str(d) for d in ((cfg.get("rootfs") or {}).get("diff_ids") or [])]
+            except (ValueError, TypeError, OSError, EOFError) as e:
+                return False, f"读取镜像配置文件失败: {cfg_name} ({e})"
+            if not layers and not diff_ids:
+                return True, "无镜像层数据, 跳过层校验"
+            if len(diff_ids) != len(layers):
+                return False, f"镜像层数不匹配: manifest 列出 {len(layers)} 层, 配置声明 {len(diff_ids)} 层"
+            for i, layer_name in enumerate(layers):
+                l_member = next(
+                    (n for n in names
+                     if n == layer_name or os.path.basename(n) == os.path.basename(layer_name)),
+                    None,
+                )
+                if not l_member:
+                    return False, f"未找到第 {i + 1} 层数据: {layer_name}"
+                stream = tf.extractfile(l_member)
+                if stream is None:
+                    return False, f"第 {i + 1} 层数据无法读取: {layer_name}"
+                h = hashlib.sha256()
+                try:
+                    head = stream.read(2)
+                    if head == b"\x1f\x8b":
+                        # gzip 压缩层: diffID 摘要计算的是解压后的数据
+                        with gzip.GzipFile(fileobj=_Peeked(stream, head)) as gz:
+                            while True:
+                                chunk = gz.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                h.update(chunk)
+                    else:
+                        if head:
+                            h.update(head)
+                        while True:
+                            chunk = stream.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                except (OSError, EOFError, ValueError, zlib.error) as e:
+                    return False, f"第 {i + 1} 层数据读取/解压失败: {layer_name} ({e})"
+                got = "sha256:" + h.hexdigest()
+                want = diff_ids[i].strip().lower()
+                if not want.startswith("sha256:"):
+                    want = "sha256:" + want
+                if got != want:
+                    return False, (
+                        f"第 {i + 1} 层数据校验失败: 期望 {want}, 实际 {got}. "
+                        f"镜像包很可能下载不完整或已损坏, 请删除后重新下载; "
+                        f"若重新下载后仍报同样错误, 说明源文件有问题, 请反馈给镜像包发布方"
+                    )
+        return True, f"{len(layers)} 层数据摘要全部匹配"
+
+    def _sync_preselected_package(self, svc, required, pkg_path):
+        """服务器已有 required 镜像且用户预选了镜像包时的同步策略。
+
+        比较包内镜像与服务器镜像的 image ID (config 摘要):
+        - 一致 -> 不上传, 直接使用服务器上的镜像 (省去几百 MB 传输);
+        - 不一致 / 无法比较 -> 导入预选包 (docker load 会把该 tag 更新为包内内容)。
+        返回 (ok, detail)。
+        """
+        ok, detail, tags, pkg_id = self._inspect_image_tar(pkg_path)
+        if not ok:
+            self.log(f"预选镜像包校验失败 [{svc}]: {detail}", "warn")
+            return False, f"镜像包校验失败: {detail}"
+        if pkg_id is None:
+            self.log("无法读取预选镜像包的 image ID, 按不一致处理, 导入预选包", "warn")
+        code, out, err = self.remote.run(
+            "docker inspect --format '{{.Id}}' " + shlex.quote(required), timeout=60)
+        server_id = out.strip().lower() if code == 0 else ""
+        if pkg_id and server_id and pkg_id == server_id:
+            self.log(
+                f"预选镜像包与服务器镜像内容一致 (image ID {server_id[:19]}...), "
+                f"不上传, 直接使用服务器上的镜像", "ok",
+            )
+            return True, "consistent"
+        if server_id:
+            self.log(
+                f"服务器镜像与预选镜像包不一致 "
+                f"(服务器 {server_id[:19]}... / 包 {str(pkg_id)[:19] if pkg_id else '未知'}...), "
+                f"导入预选包 ...", "warn",
+            )
+        return self._load_image_from_tar(svc, required, tar_path=pkg_path)
+
+    def _load_image_from_tar(self, svc, required_image, tar_path=None):
+        """上传镜像包到服务器并 docker load 导入, 确保存在 required_image。
+
+        tar_path 为 None 时弹窗让用户选择。返回 (ok, detail):
+        失败时 detail 携带具体的失败原因 (文件校验/上传/docker load 退出码与输出等)。
+        """
+        if tar_path is None:
+            tar_path = self.ask_openfile(
+                "选择镜像包",
+                f"请选择服务 [{svc}] 需要的镜像包文件 (.tar / .tar.gz):\n"
+                f"可从以下地址下载:\n  - {IMAGE_DOWNLOAD_URLS.get(svc, IMAGE_DOWNLOAD_URLS['grafana'])}",
+                # tkinter filedialog 的多个通配符必须用空格分隔, 分号会导致过滤器失效
+                [("镜像包 (*.tar *.tar.gz *.tgz)", "*.tar *.tar.gz *.tgz"), ("所有文件 (*.*)", "*.*")],
+            )
+            if not tar_path:
+                self.log("未选择镜像包", "warn")
+                return False, "未选择镜像包"
+
+        if not os.path.isfile(tar_path):
+            return False, f"镜像包文件不存在或已被移动: {tar_path}"
+        ok, detail, tags, _pkg_id = self._inspect_image_tar(tar_path)
+        if not ok:
+            self.log(f"镜像包校验失败 [{svc}]: {detail}", "error")
+            return False, f"镜像包校验失败: {detail}"
+        if required_image not in tags:
+            self.log(
+                f"镜像包内容为 {', '.join(tags)}, 与所需镜像 {required_image} 不一致, "
+                f"导入后将自动 docker tag 补齐", "warn",
+            )
+
+        # docker load 会逐层重算数据摘要, 坏包往往要等上传完才暴露
+        # (invalid diffID); 上传前先在本地做同样的逐层校验, 避免白传几百 MB
+        self.log("校验镜像包各层数据完整性 (大包约需数秒) ...", "info")
+        v_ok, v_detail = self._verify_layer_digests(tar_path)
+        if not v_ok:
+            self.log(f"镜像包内容校验失败: {v_detail}", "error")
+            return False, f"镜像包内容校验失败: {v_detail}"
+        self.log(f"镜像包内容校验通过: {v_detail}", "ok")
 
         # 镜像列表只取 stdout, 避免 stderr 噪音进入集合影响前后对比
         _, before, _err = self.remote.run("docker images --format '{{.Repository}}:{{.Tag}}'")
@@ -1318,7 +1668,11 @@ class DeployApp(tk.Tk):
         remote_path = f"{self._resolve_remote_dir(home_dir)}/images/{fname}"
         size_mb = os.path.getsize(tar_path) / (1024 * 1024)
         self.log(f"上传镜像包 {fname} ({size_mb:.1f} MB) 到服务器，文件较大时请耐心等待 ...", "info")
-        self.remote.upload_file(tar_path, remote_path, log=self.log)
+        try:
+            self.remote.upload_file(tar_path, remote_path, log=self.log)
+        except Exception as e:
+            self.log(f"镜像包上传失败: {e}", "error")
+            return False, f"镜像包上传失败: {e}"
         self.log("镜像包上传完成", "ok")
 
         qpath = shlex.quote(remote_path)
@@ -1333,13 +1687,16 @@ class DeployApp(tk.Tk):
             self.log(merged)
         if code != 0:
             self.log("docker load 执行失败", "error")
-            return False
+            return False, (
+                f"docker load 退出码 {code}: {error_excerpt(out, err) or '详见上方日志'}"
+                f" (镜像包已通过本地逐层校验, 若仍失败请检查服务器磁盘空间 df -h 与 docker 状态)"
+            )
 
         _, after, _err2 = self.remote.run("docker images --format '{{.Repository}}:{{.Tag}}'")
         after_set = {l.strip() for l in after.splitlines() if l.strip()}
         if required_image in after_set:
             self.log(f"镜像导入成功: {required_image}", "ok")
-            return True
+            return True, required_image
 
         new_images = sorted(after_set - before_set)
         target = None
@@ -1359,11 +1716,14 @@ class DeployApp(tk.Tk):
             )
             if code == 0:
                 self.log(f"已将 {target} 标记为 {required_image}", "ok")
-                return True
+                return True, target
             self.log(f"docker tag 失败: {merge_output(out, err)}", "error")
-            return False
-        self.log(f"导入后未发现所需镜像 {required_image}", "error")
-        return False
+            return False, f"docker tag {target} -> {required_image} 失败: {error_excerpt(out, err) or '详见日志'}"
+        detail = f"导入后未发现所需镜像 {required_image}"
+        if not new_images:
+            detail += f" (docker load 后镜像列表无新增; 包内容: {', '.join(tags)})"
+        self.log(detail, "error")
+        return False, detail
 
     _TARGET_RE = re.compile(r"^(\[[0-9a-fA-F:]+\]|[\w.-]+):(\d+)$")
 

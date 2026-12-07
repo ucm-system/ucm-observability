@@ -11,6 +11,7 @@
   如果服务器上未找到镜像，部署工具会尝试 `docker pull` 下载，也可以从以下地址下载镜像包并导入服务器:
   - [Grafana 镜像包下载](https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Grafana)（对应镜像 `grafana/grafana:latest`）
   - [Prometheus 镜像包下载](https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Prometheus)（对应镜像 `prom/prometheus:latest`）
+  - 也可在部署工具界面预选本地镜像包（`.tar` / `.tar.gz`），部署时自动上传并 `docker load` 导入，无需服务器连接外网（上传前逐层校验包数据完整性，坏包不会白传）
 
 
 ## 一键部署（for Windows PC）
@@ -27,6 +28,7 @@
 - 填写远程服务器 SSH 连接信息 (主机、端口、用户名、密码；密码框旁可勾选"显示密码"，在任意 SSH 输入框按回车即可触发"连接测试")
 - 点击 "连接测试" 确认连接正常（连接信息会在连接成功后自动保存到本地，下次启动自动回填；密码不会保存）
 - 确认容器镜像名称是否正确 (自动从 `docker-compose.yaml` 读取)
+- 服务器无法连外网时，可在 "容器镜像与端口" 区预选本地镜像包 ("Prometheus 包..." / "Grafana 包...")，部署时自动上传导入；选择时即校验包内容
 - 按需修改部署目录 (默认 `~/ucm-observability`，支持 `~` 前缀)
 - 填写 vllm 服务地址 (每行一个, `host:port` 格式，支持 `[IPv6]:port`；输入时自动校验格式并即时提示)
 - 点击 "开始部署"
