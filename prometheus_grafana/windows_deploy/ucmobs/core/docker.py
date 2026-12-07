@@ -261,6 +261,21 @@ class DockerOps:
             raise DockerError("无法获取执行机用户主目录 (echo $HOME)")
         return home
 
+    def disk_free_mb(self, path: str) -> int:
+        """查询目标路径所在文件系统剩余空间 (MB); 无法解析时返回 -1."""
+        result = self.host.run("df -Pm %s" % shlex.quote(path or "/"))
+        lines = [line for line in (result.out or "").splitlines()
+                 if line.strip()]
+        if not lines:
+            return -1
+        parts = lines[-1].split()
+        if len(parts) < 4:
+            return -1
+        try:
+            return int(parts[3])
+        except ValueError:
+            return -1
+
     # ------------------------------------------------------------ 端口
 
     def listening_ports(self) -> Set[int]:

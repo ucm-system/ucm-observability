@@ -8,8 +8,9 @@ import pytest
 import yaml
 
 from ucmobs.core.deploy import (DeployConfig, DeployEvents, DeployPipeline,
-                                Interaction, UninstallFlow, normalize_target,
-                                parse_targets)
+                                Interaction, UninstallFlow, format_free_mb,
+                                normalize_target, parse_targets,
+                                resolve_deploy_dir)
 from ucmobs.core.docker import DockerOps
 from ucmobs.core.remote import RemoteHost
 
@@ -164,6 +165,28 @@ def test_normalize_target_rejects_invalid(raw):
     assert normalize_target(raw) is None
 
 
+# ------------------------------------------------------------ 部署目录解析
+
+
+@pytest.mark.parametrize("deploy_dir,home,expected", [
+    ("~/ucm-observability", "/root", "/root/ucm-observability"),
+    ("~", "/root", "/root"),
+    ("ucm-observability", "/root", "/root/ucm-observability"),
+    ("/data/ucmobs", "/root", "/data/ucmobs"),
+    ("/data/ucmobs/", "/root", "/data/ucmobs"),
+    ("", "/root", "/root"),
+    ("  ~/obs  ", "/home/ops", "/home/ops/obs"),
+])
+def test_resolve_deploy_dir_variants(deploy_dir, home, expected):
+    assert resolve_deploy_dir(deploy_dir, home) == expected
+
+
+def test_format_free_mb():
+    assert format_free_mb(512) == "512MB"
+    assert format_free_mb(2048) == "2.0GB"
+    assert format_free_mb(80000) == "78.1GB"
+
+
 # ------------------------------------------------------------ happy path
 
 
@@ -237,6 +260,12 @@ def test_pipeline_staged_prometheus_targets_and_compose(tmp_path):
     assert services["prometheus"]["ports"] == ["19090:9090"]
     assert services["grafana"]["image"] == "grafana/grafana:latest"
     assert services["grafana"]["ports"] == ["13000:3000"]
+    # Prometheus 启动参数含数据保留上限 (时间/容量先到为准)
+    command = services["prometheus"]["command"]
+    assert "--config.file=/etc/prometheus/prometheus.yml" in command
+    assert "--storage.tsdb.path=/prometheus" in command
+    assert "--storage.tsdb.retention.time=15d" in command
+    assert "--storage.tsdb.retention.size=10GB" in command
     for svc, data_dir in (("prometheus", "prom-data"), ("grafana", "grafana-data")):
         volumes = services[svc]["volumes"]
         assert "${PWD}/%s:" % data_dir in " ".join(volumes)
@@ -343,6 +372,61 @@ def test_pipeline_port_conflict_user_accepts_continues():
     assert interaction.asked_confirms == []
 
 
+# ------------------------------------------------------------ 磁盘空间检查
+
+
+def _df_handlers(avail_mb):
+    tail = "/dev/sda1 100000 20000 %d 21%% /\n" % avail_mb
+    return {"df -Pm": FakeExec(
+        out="Filesystem 1M-blocks Used Available Use% Mounted on\n" + tail)}
+
+
+def test_pipeline_env_checks_disk_and_reports_free():
+    handlers = base_handlers()
+    handlers.update(_df_handlers(80000))
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, events=events)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert "磁盘剩余" in events.step_message("env")
+    assert any("部署目录所在磁盘剩余" in m for m, _l in events.logs)
+
+
+def test_pipeline_low_disk_asks_confirmation():
+    handlers = base_handlers()
+    handlers.update(_df_handlers(1024))
+    interaction = ScriptedInteraction(confirms=[False])
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers,
+                                       interaction=interaction, events=events)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "磁盘空间不足" in result.message
+    assert interaction.asked_confirms[0][0] == "磁盘空间不足"
+    assert "10GB" in interaction.asked_confirms[0][1]  # 提示保留上限
+    assert events.status_of("env") == "error"
+    assert events.status_of("images") == "skip"
+
+
+def test_pipeline_low_disk_user_continues():
+    handlers = base_handlers()
+    handlers.update(_df_handlers(1024))
+    interaction = ScriptedInteraction(confirms=[True])
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, interaction=interaction)
+    result = pipeline.run()
+    assert result.ok, result.message
+
+
+def test_pipeline_disk_check_unavailable_warns_and_continues():
+    handlers = base_handlers()
+    handlers["df -Pm"] = FakeExec(out="")  # df 无输出
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, events=events)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert any("跳过空间检查" in m for m, _l in events.logs)
+
+
 # ------------------------------------------------------------ 镜像获取策略
 
 
@@ -394,6 +478,7 @@ def test_pipeline_preselected_offline_tar_used_without_pull(tmp_path):
     handlers = base_handlers(images_output="")  # 镜像不存在
     handlers.pop("docker pull", None)
     handlers.pop("docker images", None)
+    handlers.update(_df_handlers(80000))  # 磁盘检查走 handler, 不消耗 FIFO 队列
     handlers["images/grafana.tar"] = FakeExec(out="Loaded image: grafana/grafana:latest\n")
     graf_tar = write_image_tar(tmp_path, "grafana.tar")
     execs = [
@@ -417,6 +502,7 @@ def test_pipeline_preselected_offline_tar_used_without_pull(tmp_path):
 def test_pipeline_pull_success_when_missing(tmp_path):
     handlers = base_handlers(images_output="")  # 不存在
     handlers["docker pull"] = FakeExec(out="Status: Downloaded\n", code=0)
+    handlers.update(_df_handlers(80000))  # 磁盘检查走 handler, 不消耗 FIFO 队列
     # pull 成功后再查 image_exists -> handlers 依旧返回空 -> 会被判定失败!
     # 因此用队列: 第一次查询(存在性) 空, pull 后查询返回存在
     client = FakeSSHClient(handlers={k: v for k, v in handlers.items() if k != "docker images"})
@@ -433,6 +519,7 @@ def test_pipeline_pull_success_when_missing(tmp_path):
     pipeline = DeployPipeline(host, docker, cfg, ScriptedInteraction(), EventRecorder())
     result = pipeline.run()
     assert result.ok, result.message
+    assert any("docker pull prom/prometheus" in cmd for cmd in client.commands)
 
 
 # ------------------------------------------------------------ 启动/健康失败

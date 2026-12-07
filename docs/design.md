@@ -204,9 +204,9 @@ class DeployPipeline:
 | # | key | 标题 | 主要动作 | 用户可见输出示例 |
 |---|-----|------|----------|------------------|
 | 1 | connect | 连接执行机 | SSH 连接 + 系统信息 | `正在连接 root@10.0.0.5:22 ...`、`SSH 连接成功` |
-| 2 | env | 检查环境 | docker 版本、compose 检测、端口占用检测(冲突需确认) | `docker 27.0.3 已安装`、`端口 9090/3000 空闲` |
+| 2 | env | 检查环境 | docker 版本、compose 检测、部署目录解析、磁盘剩余空间检查(不足 2GB 需确认)、端口占用检测(冲突需确认) | `docker 27.0.3 已安装`、`部署目录所在磁盘剩余 78.1GB`、`端口 9090/3000 空闲` |
 | 3 | images | 准备镜像 | 逐服务: 已存在跳过 / 预选包导入 / 自动 pull / 失败交互 | `prom/prometheus:latest 不存在,开始 docker pull...`、`上传镜像包 45% (120MB/266MB)` |
-| 4 | config | 生成配置 | 本地暂存: 按目标生成 prometheus.yml、改写 compose(镜像/端口/持久化/自启)、收集面板(内置+自定义) | `生成 prometheus.yml: 2 个采集目标`、`面板 7 个: 内置 5 + 自定义 2` |
+| 4 | config | 生成配置 | 本地暂存: 按目标生成 prometheus.yml、改写 compose(镜像/端口/持久化/自启/指标保留上限)、收集面板(内置+自定义) | `生成 prometheus.yml: 2 个采集目标`、`面板 7 个: 内置 5 + 自定义 2` |
 | 5 | upload | 上传文件 | SFTP 上传暂存目录(逐文件进度) | `上传 docker-compose.yaml 完成`、`上传 dashboards/grafana_vllm.json` |
 | 6 | start | 启动服务 | `docker compose up -d`(流式输出) | compose 输出逐行入日志 |
 | 7 | health | 健康检查 | compose ps 校验 + Grafana `/api/health` 轮询(最长 90s) | `等待 Grafana 就绪 (3/30)...`、`Grafana 已就绪` |
@@ -217,14 +217,15 @@ class DeployPipeline:
 ### 配置生成细节
 
 - `prometheus.yml`: 保留 `global`,重建 `scrape_configs`,每个 vLLM 地址一个 job (`vllm`, `vllm-2`, ...);
-- `docker-compose.yaml`: 服务镜像替换为用户填写值,端口映射 `"{host}:{container}"`,追加数据持久化卷 `${PWD}/prom-data:/prometheus`、`${PWD}/grafana-data:/var/lib/grafana` 与 `restart: unless-stopped`(服务器重启后自动恢复,历史数据不丢);
+- `docker-compose.yaml`: 服务镜像替换为用户填写值,端口映射 `"{host}:{container}"`,追加数据持久化卷 `${PWD}/prom-data:/prometheus`、`${PWD}/grafana-data:/var/lib/grafana` 与 `restart: unless-stopped`(服务器重启后自动恢复,历史数据不丢);prometheus 服务显式设置启动参数并限制指标保留(`--storage.tsdb.retention.time=15d` + `--storage.tsdb.retention.size=10GB`,先到为准),防止监控数据无限增长写满磁盘;
+- 部署目录由用户配置(`resolve_deploy_dir` 解析 `~`/相对/绝对路径),env 步骤经 `df -Pm` 检查其所在磁盘剩余空间,低于 2GB(MIN_FREE_MB_WARN)时交互确认;
 - `grafana-datasource.yml`、`grafana-dashboard-provider.yml` 原样上传(provider 面板目录 `/var/lib/grafana/dashboards` 会加载目录下全部 JSON,即自动导入通道);
 - 面板: 内置 5 个 + 用户自定义,统一写入 `dashboards/`,重名自动加序号后缀。
 
 ## 6. UI 设计 (`ui/app.py`)
 
 - **SSH 连接区**: 主机/端口/用户名/密码(显示密码切换) + `连接测试`/`断开` + 连接状态;连接成功后保存主机/端口/用户名(密码不保存)到用户目录 JSON,下次自动回填;
-- **部署配置区**: 镜像名(从 compose 默认回填)+ 端口、部署目录、离线镜像包预选(两个文件选择,可选)、vLLM 目标输入行(一个服务一个输入框,"+ 添加服务"/"✕" 增删,失焦即时校验并标红;格式提示: 推荐 ip:port,兼容 http://ip:port 与 http://ip:port/v1,统一经 normalize_target 归一化)、自定义面板列表(添加/移除,添加时即时校验并列出标题);
+- **部署配置区**: 镜像名(从 compose 默认回填)+ 端口、部署目录(用户自配置,附用途说明提示;连接后显示实际绝对路径与磁盘剩余空间,输入框失焦时后台刷新)、离线镜像包预选(两个文件选择,可选;预选区附可点击的下载链接,复用 IMAGE_DOWNLOAD_URLS,拉取失败弹窗同源)、vLLM 目标输入行(一个服务一个输入框,"+ 添加服务"/"✕" 增删,失焦即时校验并标红;格式提示: 推荐 ip:port,兼容 http://ip:port 与 http://ip:port/v1,统一经 normalize_target 归一化)、自定义面板列表(添加/移除,添加时即时校验并列出标题);
 - **步骤面板**: 8 行步骤,状态图标 `○ 待执行 / ● 进行中 / ✓ 完成 / ✗ 失败 / − 跳过`,当前步骤行显示实时详情文本;底部总进度条;
 - **操作区**: `开始部署`、`卸载…`、`打开 Grafana 面板`(部署成功后启用,`webbrowser.open`)、`清空日志`、`导出日志`;成功后同时自动打开浏览器并记录日志;
 - **日志区**: 彩色级别标签(`[信息]/[成功]/[警告]/[错误]`),步骤头行 `==== 步骤 3/8: 准备镜像 ====`;
