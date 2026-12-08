@@ -138,6 +138,71 @@ def test_run_stream_emits_final_partial_line():
     assert lines == ["no-newline-at-end"]
 
 
+def test_run_stream_idle_callback_fires_while_silent():
+    """命令长时间无输出时周期回调 on_idle (elapsed 为静默秒数)."""
+    from fakes import HangingChannel, HangingExec
+    channel = HangingChannel(code=0)
+    client = FakeSSHClient(handlers={"sleep": HangingExec(channel)})
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+    calls = []
+
+    def on_idle(elapsed):
+        calls.append(elapsed)
+        if len(calls) >= 3:
+            channel.release = True  # 第 3 次心跳后命令结束
+
+    result = host.run_stream("sleep 100", timeout=5, on_idle=on_idle,
+                             idle_interval=0)
+    assert result.code == 0
+    assert len(calls) == 3
+    assert all(e >= 0 for e in calls)
+
+
+def test_run_stream_on_idle_exception_closes_channel_and_propagates():
+    """on_idle 抛异常 (如取消) 时: 关闭通道, 异常向上传播."""
+    from fakes import HangingChannel, HangingExec
+    channel = HangingChannel(code=0)
+    client = FakeSSHClient(handlers={"sleep": HangingExec(channel)})
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+
+    def on_idle(_elapsed):
+        channel.release = True
+        raise RuntimeError("cancelled-by-user")
+
+    with pytest.raises(RuntimeError, match="cancelled-by-user"):
+        host.run_stream("sleep 100", timeout=5, on_idle=on_idle,
+                        idle_interval=0)
+    assert channel.closed is True
+
+
+def test_run_stream_no_idle_callback_when_output_flows():
+    """输出到达即重置静默计时: 短暂间隔 (小于 idle_interval) 不触发心跳."""
+    from fakes import HangingChannel, HangingExec
+    channel = HangingChannel(code=0)
+    channel._out = b"progress\n"
+    client = FakeSSHClient(handlers={"loop": HangingExec(channel)})
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+    calls = []
+    lines = []
+
+    orig_ready = channel.recv_ready
+
+    def _ready():
+        if orig_ready():
+            return True
+        channel.release = True  # 输出耗尽即结束命令
+        return False
+
+    channel.recv_ready = _ready
+    host.run_stream("loop", timeout=5, on_line=lines.append,
+                    on_idle=calls.append, idle_interval=1.0)
+    assert lines == ["progress"]
+    assert calls == []
+
+
 # ------------------------------------------------------------------ 上传
 
 

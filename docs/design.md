@@ -95,8 +95,11 @@ class RemoteHost:
     def is_connected(self) -> bool
     def close(self)
     def run(self, command, timeout=180) -> CommandResult
-    def run_stream(self, command, timeout=600, on_line=None) -> CommandResult
+    def run_stream(self, command, timeout=600, on_line=None,
+                   on_idle=None, idle_interval=10.0) -> CommandResult
         # 合并 stdout+stderr, 逐行回调(实时); 兼容 \r 进度行(docker pull)
+        # on_idle(elapsed): 静默 idle_interval 秒时周期回调 (心跳/取消);
+        # 回调抛出的异常先关闭通道再向上传播 (取消立即生效)
     def upload_file(self, local_path, remote_path, progress=None, timeout=600)
         # progress(transferred, total) — SFTP callback, 内部节流由调用方决定
     def upload_dir(self, local_dir, remote_dir, file_progress=None)
@@ -115,7 +118,9 @@ class DockerOps:
     def ensure_compose(self) -> str                # "docker compose" | "docker-compose"
     def image_exists(self, image) -> bool
     def image_id(self, image) -> str | None
-    def pull_image(self, image, on_line=None) -> CommandResult   # 退出码 0 为成功
+    def pull_image(self, image, on_line=None, on_idle=None,
+                   idle_interval=5.0) -> CommandResult   # 退出码 0 为成功
+        # 流式输出 + 静默心跳; 远端超时(RemoteError)转为退出码 1 的友好结果(网络不可达提示)
     def load_tar(self, svc, local_tar, image, remote_dir, on_progress=None) -> None
         # 上传 tar 到 remote_dir/images/ → docker load → image_exists 校验 → 清理
     def compose_up(self, remote_dir, on_line=None) -> CommandResult
@@ -210,7 +215,7 @@ class DeployPipeline:
 |---|-----|------|----------|------------------|
 | 1 | connect | 连接执行机 | SSH 连接 + 系统信息 | `正在连接 root@10.0.0.5:22 ...`、`SSH 连接成功` |
 | 2 | env | 检查环境 | docker 版本、compose 检测、部署目录解析、磁盘剩余空间检查(不足 2GB 需确认)、端口占用检测(冲突需确认) | `docker 27.0.3 已安装`、`部署目录所在磁盘剩余 78.1GB`、`端口 9090/3000 空闲` |
-| 3 | images | 准备镜像 | 逐服务: 已存在跳过; 离线模式用所选包导入(缺包报错, 不 pull); 联网模式预选包兼容导入 / 自动 pull / 失败交互 | `离线模式: 使用本地镜像包 ...`、`prom/prometheus:latest 不存在,开始 docker pull...`、`上传镜像包 45% (120MB/266MB)` |
+| 3 | images | 准备镜像 | 逐服务: 已存在跳过; 离线模式用所选包导入(缺包报错, 不 pull); 联网模式预选包兼容导入 / 自动 pull / 失败交互。pull 可见性: 里程碑行进主日志、噪音进度行 5s 节流、静默 5s 心跳提示、行级+静默期取消 | `离线模式: 使用本地镜像包 ...`、`prom/prometheus:latest 不存在,开始 docker pull...`、`docker pull 无新输出 15s (下载较慢或网络不可达), 可点 "取消" 中止 ...`、`上传镜像包 45% (120MB/266MB)` |
 | 4 | config | 生成配置 | 本地暂存: 按目标生成 prometheus.yml、改写 compose(镜像/端口/持久化/自启/指标保留上限)、收集面板(内置+自定义) | `生成 prometheus.yml: 2 个采集目标`、`面板 7 个: 内置 5 + 自定义 2` |
 | 5 | upload | 上传文件 | SFTP 上传暂存目录(逐文件进度) | `上传 docker-compose.yaml 完成`、`上传 dashboards/grafana_vllm.json` |
 | 6 | start | 启动服务 | `docker compose up -d`(流式输出) | compose 输出逐行入日志 |

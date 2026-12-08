@@ -15,6 +15,7 @@ import re
 import shlex
 import shutil
 import tempfile
+import time
 import traceback
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
@@ -24,7 +25,7 @@ import yaml
 from ..resources import (DASHBOARDS_DIR, DATASOURCE_YML, PROVIDER_YML,
                          load_compose_template, load_prometheus_template)
 from .dashboards import collect_dashboards, write_dashboards
-from .docker import DockerOps, LineDeduper, excerpt, normalize_image
+from .docker import DockerOps, excerpt, normalize_image
 
 TARGET_RE = re.compile(r"^(\[[0-9a-fA-F:]+\]|[\w.-]+):(\d+)$")
 
@@ -432,11 +433,40 @@ class DeployPipeline:
             "镜像准备失败: %s (已尝试 %d 次仍无法获取)" % (image, MAX_IMAGE_ATTEMPTS)
         )
 
+    # docker pull 输出中的重复性进度行 (可带 layer ID 前缀 "abc123: ");
+    # 仅节流进主日志, 步骤详情仍逐行刷新
+    _PULL_NOISY_LINE = re.compile(
+        r"^(?:[0-9a-f]{12}: )?(Downloading|Extracting|Verifying|Pulling fs|Waiting)\b"
+    )
+    PULL_LOG_THROTTLE_S = 5.0
+
     def _pull(self, step: StepInfo, image: str):
-        dedupe = LineDeduper(
-            lambda line: self._progress(step, line)
-        )
-        return self.docker.pull_image(image, on_line=dedupe)
+        state = {"last_noisy_log": 0.0}
+
+        def _on_line(line: str):
+            self._check_cancel()  # 有输出时也响应取消 (拉取中可随时中止)
+            line = (line or "").rstrip()
+            if not line:
+                return
+            self._progress(step, "[%s] %s" % (image, line))
+            now = time.monotonic()
+            if self._PULL_NOISY_LINE.match(line.strip()):
+                # 进度行最多每 5 秒进一次主日志
+                if now - state["last_noisy_log"] >= self.PULL_LOG_THROTTLE_S:
+                    state["last_noisy_log"] = now
+                    self.log("docker pull %s: %s" % (image, line.strip()))
+            else:
+                # 里程碑行 (Pulling from / Digest / Status / 错误) 全部进主日志
+                self.log("docker pull %s: %s" % (image, line.strip()))
+
+        def _on_idle(elapsed: float):
+            self._check_cancel()  # 静默期同样响应取消
+            message = ("docker pull %s 无新输出 %.0fs (下载较慢或网络不可达), "
+                       "可点 \"取消\" 中止 ..." % (image, elapsed))
+            self.log(message, "warn")
+            self._progress(step, "[%s] %s" % (image, message))
+
+        return self.docker.pull_image(image, on_line=_on_line, on_idle=_on_idle)
 
     def _load_tar(self, step: StepInfo, svc: str, local_tar: str, image: str) -> str:
         images_dir = self._remote_dir + "/images"

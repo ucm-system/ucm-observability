@@ -15,7 +15,7 @@ import shlex
 import time
 from typing import Callable, Iterable, List, Optional, Set
 
-from .remote import CommandResult
+from .remote import CommandResult, RemoteError
 
 
 class DockerError(RuntimeError):
@@ -138,12 +138,28 @@ class DockerOps:
         return result.out.strip().splitlines()[0] if result.out.strip() else None
 
     def pull_image(self, image: str,
-                   on_line: Optional[Callable[[str], None]] = None) -> CommandResult:
+                   on_line: Optional[Callable[[str], None]] = None,
+                   on_idle: Optional[Callable[[float], None]] = None,
+                   idle_interval: float = 5.0) -> CommandResult:
+        """docker pull, 流式回调输出行; 静默超过 idle_interval 秒时回调 on_idle.
+
+        超时(远端无响应)转换为退出码 1 的结果而非异常, 便于上层弹窗重试.
+        """
         image = normalize_image(image)
         self.log("开始 docker pull %s ..." % image)
-        result = self.host.run_stream(
-            "docker pull %s" % shlex.quote(image), timeout=1800, on_line=on_line
-        )
+        try:
+            result = self.host.run_stream(
+                "docker pull %s" % shlex.quote(image), timeout=1800,
+                on_line=on_line, on_idle=on_idle, idle_interval=idle_interval,
+            )
+        except RemoteError as exc:
+            self.log("docker pull 中断: %s" % exc, "error")
+            return CommandResult(
+                1,
+                "docker pull 超时中断: 远端长时间无响应, 网络可能不通或 registry "
+                "不可达 (%s)" % exc,
+                "",
+            )
         if result.code == 0:
             self.log("docker pull 完成: %s" % image, "ok")
         else:

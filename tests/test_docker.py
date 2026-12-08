@@ -136,6 +136,45 @@ def test_pull_image_failure_reports_code():
     assert result.code == 1
 
 
+def test_pull_image_timeout_converts_to_failed_result():
+    """远端长时间无响应 (run_stream 超时) 转为退出码 1 的友好结果, 不抛异常."""
+    from ucmobs.core.remote import CommandResult, RemoteError
+
+    docker, _ = make_docker()
+
+    def _raise_stream(command, timeout=None, on_line=None,
+                      on_idle=None, idle_interval=None):
+        raise RemoteError("命令执行超时 (1800s): docker pull grafana/grafana")
+
+    docker.host.run_stream = _raise_stream
+    result = docker.pull_image("grafana/grafana")
+    assert result.code == 1
+    assert "超时" in result.out
+    assert "网络" in result.out
+
+
+def test_pull_image_passes_idle_callback_to_stream():
+    from ucmobs.core.remote import CommandResult
+
+    docker, _ = make_docker()
+    captured = {}
+
+    def _fake_stream(command, timeout=None, on_line=None,
+                     on_idle=None, idle_interval=None):
+        captured.update(on_line=on_line, on_idle=on_idle,
+                        idle_interval=idle_interval, timeout=timeout)
+        return CommandResult(0, "Status: Downloaded\n", "")
+
+    docker.host.run_stream = _fake_stream
+    on_line = lambda line: None  # noqa: E731
+    on_idle = lambda elapsed: None  # noqa: E731
+    docker.pull_image("prom/prometheus", on_line=on_line, on_idle=on_idle)
+    assert captured["on_line"] is on_line
+    assert captured["on_idle"] is on_idle
+    assert captured["idle_interval"] == 5.0
+    assert captured["timeout"] == 1800
+
+
 # ------------------------------------------------------------ load_tar
 
 

@@ -626,6 +626,80 @@ def test_pipeline_cancel_before_start():
     assert events.status_of("done") == "skip"
 
 
+def test_pipeline_cancel_during_pull_interrupts():
+    """拉取过程中取消: 第一条 pull 输出即触发取消, 立即中断而非等命令结束."""
+    handlers = base_handlers(images_output="")  # 镜像不存在
+    handlers.update(_df_handlers(80000))
+    handlers["docker pull"] = FakeExec(out="Downloading 10%\nDownloading 20%\n", code=0)
+    client = FakeSSHClient(handlers=handlers)
+    host = RemoteHost(client_factory=lambda *a: client)
+    host.connect("10.0.0.5", 22, "root", "pw")
+    events = EventRecorder()
+    pipeline = DeployPipeline(
+        host, DockerOps(host), DeployConfig(host="10.0.0.5",
+                                            vllm_targets=["10.0.1.9:8000"]),
+        ScriptedInteraction(), events,
+        cancel=lambda: any("docker pull" in cmd for cmd in client.commands),
+    )
+    result = pipeline.run()
+    assert result.cancelled is True
+    assert result.ok is False
+    assert events.status_of("images") == "error"
+    assert any("已取消" in msg for _k, _s, msg in events.ends)
+
+
+PULL_SAMPLE_OUTPUT = (
+    "latest: Pulling from library/grafana\n"
+    "261da4165f1e: Pulling fs layer\n"
+    "261da4165f1e: Downloading [===>    ]  10.2MB/1.02GB\n"
+    "261da4165f1e: Downloading [=======> ] 55.4MB/1.02GB\n"
+    "261da4165f1e: Verifying Checksum\n"
+    "261da4165f1e: Download complete\n"
+    "261da4165f1e: Extracting [========>]  10.2MB/1.02GB\n"
+    "Digest: sha256:0123456789abcdef\n"
+    "Status: Downloaded newer image for grafana/grafana:latest\n"
+)
+
+
+def test_pipeline_pull_milestones_logged_progress_throttled():
+    """pull 里程碑行进主日志; 重复进度行按 5s 节流 (同一批只记一条)."""
+    handlers = base_handlers(images_output="")
+    handlers.update(_df_handlers(80000))
+    handlers["docker pull"] = FakeExec(out=PULL_SAMPLE_OUTPUT, code=0)
+    # pull 后再查存在性需要返回存在: 用队列 (去掉 docker images handler)
+    client = FakeSSHClient(handlers={k: v for k, v in handlers.items()
+                                     if k != "docker images"})
+    client.execs = [
+        FakeExec(out=""),                       # prometheus 存在性 -> missing
+        FakeExec(out="prom/prometheus:latest"),  # pull 后确认
+        FakeExec(out=""),                        # grafana 存在性 -> missing
+        FakeExec(out="grafana/grafana:latest"),  # pull 后确认
+    ]
+    host = RemoteHost(client_factory=lambda *a: client)
+    host.connect("10.0.0.5", 22, "root", "pw")
+    events = EventRecorder()
+    pipeline = DeployPipeline(
+        host, DockerOps(host, log=events.on_log),
+        DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"]),
+        ScriptedInteraction(), events,
+    )
+    result = pipeline.run()
+    assert result.ok, result.message
+
+    log_text = "\n".join(msg for msg, _level in events.logs)
+    # 里程碑全部进主日志
+    assert "Pulling from library/grafana" in log_text
+    assert "Download complete" in log_text
+    assert "Digest: sha256:0123456789abcdef" in log_text
+    assert "Status: Downloaded newer image" in log_text
+    # 噪音行 (Pulling fs/Downloading/Verifying/Extracting) 同批内被 5s 节流:
+    # 仅每轮 pull 的第一条 ("Pulling fs layer") 进主日志, 其余被抑制
+    assert log_text.count("Pulling fs layer") == 2  # 两轮 pull 各一条
+    assert log_text.count("Downloading [") == 0
+    assert log_text.count("Verifying Checksum") == 0
+    assert log_text.count("Extracting [") == 0
+
+
 def test_pipeline_reuses_existing_connection():
     events = EventRecorder()
     client = FakeSSHClient(handlers=base_handlers())
