@@ -691,8 +691,9 @@ class DeployPipeline:
             if self.docker.all_containers_up(ps_again.out):
                 hint = ""
                 if not grafana_logs.out.strip():
-                    hint = (" (Grafana 无任何日志输出, 疑似卡在启动早期 — "
-                            "NFS 上的 sqlite 文件锁可能锁死进程)")
+                    hint = (" (Grafana 无任何日志输出, 疑似卡在启动早期或启动即崩溃 — "
+                            "NFS 上的 sqlite 初始化可能锁死进程或触发段错误, "
+                            "请核对容器退出码)")
                 raise DeployFailed(
                     "Grafana 健康检查超时 (%.0fs): 容器均在运行但 Grafana 尚未应答%s — "
                     "首次启动建库较慢 (NFS/慢磁盘常见), 稍候通常即可就绪, "
