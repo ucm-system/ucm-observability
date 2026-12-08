@@ -42,6 +42,34 @@ class FakeChannel:
         pass
 
 
+class HangingChannel(FakeChannel):
+    """模拟长时间无输出的命令通道: exit 状态由 release 控制."""
+
+    def __init__(self, code=0):
+        super().__init__(b"", b"", code)
+        self.release = False
+        self.closed = False
+
+    def exit_status_ready(self):
+        return self.release
+
+    def close(self):
+        self.closed = True
+
+
+class HangingExec:
+    """exec_command 返回值包装 HangingChannel (供 handlers 注入)."""
+
+    def __init__(self, channel):
+        self.channel = channel
+        self.stdout = FakeFile(b"", channel)
+        self.stderr = FakeFile(b"", channel)
+        self.stdin = None
+
+    def recreate(self):
+        return self
+
+
 class FakeFile:
     """模拟 paramiko stdout/stderr 文件对象."""
 
