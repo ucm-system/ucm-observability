@@ -234,7 +234,7 @@ class DeployPipeline:
 | 3 | images | 准备镜像 | 逐服务: 已存在跳过; 离线模式用所选包导入(缺包报错, 不 pull); 联网模式预选包兼容导入 / 自动 pull / 失败交互。pull 可见性: 里程碑行进主日志、噪音进度行 5s 节流、静默 5s 心跳提示、行级+静默期取消 | `离线模式: 使用本地镜像包 ...`、`prom/prometheus:latest 不存在,开始 docker pull...`、`docker pull 无新输出 15s (下载较慢或网络不可达), 可点 "取消" 中止 ...`、`上传镜像包 45% (120MB/266MB)` |
 | 4 | config | 生成配置 | 本地暂存: 按目标生成 prometheus.yml、改写 compose(镜像/端口/持久化/自启/指标保留上限)、收集面板(内置+自定义) | `生成 prometheus.yml: 2 个采集目标`、`面板 7 个: 内置 5 + 自定义 2` |
 | 5 | upload | 上传文件 | 创建并放行数据目录写权限 (chown 给镜像容器内用户, 非 root 登录回退 chmod), SFTP 上传暂存目录(逐文件进度) | `放行数据目录写权限 ...`、`上传 dashboards/grafana_vllm.json` |
-| 6 | start | 启动服务 | `docker compose up -d`(流式输出) | compose 输出逐行入日志 |
+| 6 | start | 启动服务 | `docker compose up -d --force-recreate`(流式输出; 重新部署也强制重建容器 — 应用新上传的 prometheus.yml, 并避开旧容器约 60s 的重启退避窗口) | compose 输出逐行入日志 |
 | 7 | health | 健康检查 | compose ps 校验 + Grafana `/api/health` 轮询(最长 90s) | `等待 Grafana 就绪 (3/30)...`、`Grafana 已就绪` |
 | 8 | done | 部署完成 | 汇总: URL、账号、目录 | `Grafana: http://10.0.0.5:3000  账号 admin/admin` |
 

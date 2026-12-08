@@ -311,9 +311,14 @@ class DockerOps:
 
     def compose_up(self, remote_dir: str,
                    on_line: Optional[Callable[[str], None]] = None) -> CommandResult:
-        self.log("执行 docker compose up -d ...")
-        result = self.host.run_stream(self._in_dir(remote_dir, "up -d"),
-                                      timeout=900, on_line=on_line)
+        # --force-recreate: compose 配置未变时不会动已有容器; 重新部署必须重建
+        # 才能应用新上传的 prometheus.yml (采集目标变更), 并替换仍在崩溃循环的
+        # 旧容器 (否则要等 Docker 重启退避约 60s 到点才自愈, 健康检查会误报失败)
+        self.log("执行 docker compose up -d --force-recreate ...")
+        result = self.host.run_stream(
+            self._in_dir(remote_dir, "up -d --force-recreate"),
+            timeout=900, on_line=on_line,
+        )
         return result
 
     def compose_ps(self, remote_dir: str) -> CommandResult:

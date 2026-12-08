@@ -389,6 +389,25 @@ def test_current_remote_dir_resolution(app):
     assert app._current_remote_dir() == "/data/obs"  # 绝对路径无需 SSH
 
 
+def test_uninstall_prompt_shows_actual_deploy_dir(app, monkeypatch, no_dialogs):
+    """卸载"数据目录"弹窗必须显示实际解析的部署目录, 而非写死的默认目录."""
+    remote, _ = _fake_remote({"echo $HOME": FakeExec(out="/home/ops\n")})
+    app.remote = remote
+    app.var_deploy_dir.set("~/obs")
+    answers = []
+
+    def _ask(title, message):
+        answers.append((title, message))
+        return len(answers) == 1  # 确认卸载=是; 删除数据目录=否
+
+    monkeypatch.setattr(app_mod.messagebox, "askyesno", _ask)
+    app._on_uninstall()
+    assert len(answers) == 2
+    # 第二个弹窗 (数据目录) 显示解析后的真实路径
+    assert "/home/ops/obs" in answers[1][1]
+    assert "~/ucm-observability" not in answers[1][1]
+
+
 def test_dir_info_refresh_handles_failure(app):
     remote, _ = _fake_remote({"echo $HOME": FakeExec(code=1, err="boom")})
     app.remote = remote

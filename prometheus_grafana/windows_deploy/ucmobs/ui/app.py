@@ -1045,22 +1045,24 @@ class DeployApp(tk.Tk):
                 "确认卸载",
                 "将在执行机上执行 docker compose down 停止并移除容器.\n是否继续?"):
             return
+        remote_dir = self._current_remote_dir()
         remove_data = messagebox.askyesno(
             "数据目录",
-            "是否同时删除部署目录与历史数据 (~/ucm-observability, 含 Prometheus 指标与 Grafana 配置)?\n"
-            "选择\"否\"将保留数据目录.")
+            "是否同时删除部署目录与历史数据 (%s, 含 Prometheus 指标与 Grafana 配置)?\n"
+            "选择\"否\"将保留数据目录." % remote_dir)
         self._set_busy(True)
         self.step_panel.set_steps(UninstallFlow.STEPS)
         self.log("==== 开始卸载 ====")
-        threading.Thread(target=self._worker_uninstall, args=(remove_data,),
-                         daemon=True).start()
+        self.log("卸载目标目录: %s" % remote_dir)
+        threading.Thread(target=self._worker_uninstall,
+                         args=(remove_data, remote_dir), daemon=True).start()
 
-    def _worker_uninstall(self, remove_data):
+    def _worker_uninstall(self, remove_data, remote_dir):
         try:
             events = UiEvents(self)
             docker = DockerOps(self.remote, log=events.on_log,
                                cancelled=self.cancel_event.is_set)
-            flow = UninstallFlow(docker, self._current_remote_dir(), events,
+            flow = UninstallFlow(docker, remote_dir, events,
                                  remove_data=remove_data)
             ok = flow.run()
             if ok:
