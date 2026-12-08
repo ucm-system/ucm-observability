@@ -9,17 +9,128 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import shlex
+import tarfile
 import time
-from typing import Callable, Iterable, List, Optional, Set
+from typing import Callable, Iterable, List, NamedTuple, Optional, Set
 
 from .remote import CommandResult, RemoteError
 
 
 class DockerError(RuntimeError):
     """Docker 操作失败."""
+
+
+# docker load 输出中表明镜像包损坏的特征 (下载不完整 / 传输截断 / 内容被改写).
+# 真实案例: invalid diffID for layer 0: expected "sha256:...", got "sha256:..."
+CORRUPT_TAR_PATTERNS = (
+    "invalid diffid",
+    "invalid checksum",
+    "unexpected eof",
+    "unexpected end of file",
+    "error reading tar",
+)
+
+CORRUPT_TAR_HINT = (
+    "镜像包内容校验失败: 包很可能在下载或传输过程中损坏 (不完整/被改写).\n"
+    "请重新下载镜像包 (下载时注意校验 .sha256 文件) 后重新选择."
+)
+
+
+class TarPeekInfo(NamedTuple):
+    """docker save 镜像包的元信息 (peek_tar 返回)."""
+
+    repo_tag: Optional[str]   # 包内镜像名, 如 grafana/grafana:latest
+    architecture: Optional[str]  # 如 amd64 / arm64; 无法读取时为 None
+
+
+def normalize_arch(arch: str) -> Optional[str]:
+    """归一化 CPU 架构写法: x86_64/i686->amd64, aarch64->arm64."""
+    arch = (arch or "").strip().lower()
+    if not arch:
+        return None
+    if arch in ("x86_64", "amd64", "x86-64"):
+        return "amd64"
+    if arch in ("aarch64", "arm64", "arm/v8", "arm64v8"):
+        return "arm64"
+    if arch in ("arm", "arm/v7", "arm32v7"):
+        return "arm"
+    return arch
+
+
+def sha256_file(path: str, chunk_size: int = 1024 * 1024) -> str:
+    """本地文件 SHA-256 (分块读取, 支持大镜像包)."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def parse_sha256_text(text: str) -> Optional[str]:
+    """解析 sha256 工具输出或 .sha256 文件内容中的哈希值."""
+    for token in (text or "").split():
+        token = token.strip().lower()
+        if len(token) == 64 and re.fullmatch(r"[0-9a-f]{64}", token):
+            return token
+    return None
+
+
+def peek_tar(local_tar: str) -> TarPeekInfo:
+    """读取本地 docker save 镜像包元信息 (镜像名 + 架构).
+
+    - manifest.json 缺失或字段缺失时对应项为 None (老格式/非标准包不阻断导入);
+    - 文件根本不是 tar 包时抛 DockerError (在上传前拦截, 避免白传 1GB).
+    """
+    try:
+        with tarfile.open(local_tar, "r:*") as tar:
+            manifest_fh = None
+            for member in tar.getmembers():
+                if member.name == "manifest.json" or member.name.endswith(
+                        "/manifest.json"):
+                    manifest_fh = tar.extractfile(member)
+                    break
+            repo_tag = None
+            config_name = None
+            if manifest_fh is not None:
+                try:
+                    manifest = json.loads(manifest_fh.read().decode("utf-8"))
+                    entry = manifest[0] if isinstance(manifest, list) and manifest else {}
+                    tags = entry.get("RepoTags") or []
+                    if tags:
+                        repo_tag = str(tags[0])
+                    config_name = entry.get("Config")
+                except Exception:
+                    repo_tag = None
+            architecture = None
+            if config_name:
+                for member in tar.getmembers():
+                    if member.name == config_name or member.name.endswith("/" + config_name):
+                        config_fh = tar.extractfile(member)
+                        if config_fh is not None:
+                            try:
+                                architecture = json.loads(
+                                    config_fh.read().decode("utf-8")
+                                ).get("architecture")
+                            except Exception:
+                                architecture = None
+                            break
+            return TarPeekInfo(repo_tag=repo_tag,
+                                architecture=normalize_arch(architecture))
+    except DockerError:
+        raise
+    except (tarfile.ReadError, tarfile.CompressionError, OSError) as exc:
+        raise DockerError(
+            "镜像包无法读取 (%s): 不是有效的 docker save 镜像包 (可能不是镜像包, "
+            "或下载不完整). 请核对文件后重新下载/选择" % exc
+        )
 
 
 def _noop_log(message, level="info"):
@@ -113,6 +224,19 @@ class DockerOps:
             "请安装: https://docs.docker.com/compose/install/"
         )
 
+    def remote_arch(self) -> Optional[str]:
+        """执行机 CPU 架构 (uname -m), 归一化为 amd64/arm64/...; 失败返回 None."""
+        try:
+            result = self.host.run("uname -m")
+        except RemoteError as exc:
+            self.log("无法获取执行机 CPU 架构 (%s), 跳过架构检查" % exc, "warn")
+            return None
+        if result.code != 0 or not result.out.strip():
+            return None
+        arch = normalize_arch(result.out.strip().splitlines()[0])
+        self.log("执行机 CPU 架构: %s" % arch, "ok")
+        return arch
+
     # ------------------------------------------------------------ 镜像
 
     def image_exists(self, image: str) -> bool:
@@ -172,6 +296,7 @@ class DockerOps:
                  on_line: Optional[Callable[[str], None]] = None) -> str:
         """上传本地镜像包并 docker load, 返回实际可用的镜像名.
 
+        - 上传后在执行机做 sha256sum 对比, 损坏/截断的包立即报错 (提示重新下载);
         - 优先校验目标镜像名; 包内镜像名不同时返回包内镜像名(上层用它改写 compose);
         - 包内只有镜像 ID 时尝试 docker tag 成目标名.
         """
@@ -185,16 +310,23 @@ class DockerOps:
         self.make_dirs(remote_images_dir)
         self.log("上传镜像包 %s (%s) 到执行机 ..." % (base, human_size(size)))
         self.host.upload_file(local_tar, remote_tar, progress=on_progress)
-        self.log("镜像包上传完成, 执行 docker load ...")
+        self.log("镜像包上传完成, 校验完整性 (sha256) ...")
+        self._verify_uploaded_sha256(local_tar, remote_tar)
 
+        self.log("校验通过, 执行 docker load ...")
         result = self.host.run_stream(
             "docker load -i %s" % shlex.quote(remote_tar), timeout=1800, on_line=on_line
         )
         self.host.run("rm -f %s" % shlex.quote(remote_tar))
 
         if result.code != 0:
+            output = (result.out or "") + (result.err or "")
+            lowered = output.lower()
+            if any(pattern in lowered for pattern in CORRUPT_TAR_PATTERNS):
+                raise DockerError("%s\n\n原始报错: %s"
+                                  % (CORRUPT_TAR_HINT, excerpt(output)))
             raise DockerError(
-                "docker load 失败 (退出码 %d): %s" % (result.code, excerpt(result.out))
+                "docker load 失败 (退出码 %d): %s" % (result.code, excerpt(output))
             )
         names = re.findall(r"Loaded image: (\S+)", result.out)
         ids = re.findall(r"Loaded image ID: (\S+)", result.out)
@@ -217,6 +349,26 @@ class DockerOps:
         raise DockerError(
             "docker load 完成, 但未检测到镜像 %s (输出: %s)" % (image, excerpt(result.out))
         )
+
+    def _verify_uploaded_sha256(self, local_tar: str, remote_tar: str):
+        """对比上传后文件的 sha256; 远端无 sha256sum 时告警跳过 (老系统兜底)."""
+        result = self.host.run("sha256sum %s" % shlex.quote(remote_tar))
+        remote_hash = parse_sha256_text((result.out or "") + (result.err or "")) \
+            if result.code == 0 else None
+        if not remote_hash:
+            self.log("执行机未返回 sha256 (code=%d), 跳过完整性校验"
+                     % result.code, "warn")
+            return
+        local_hash = sha256_file(local_tar)
+        if remote_hash != local_hash:
+            self.host.run("rm -f %s" % shlex.quote(remote_tar))
+            raise DockerError(
+                "完整性校验失败: 上传后的镜像包 sha256 与本地不一致\n"
+                "  本地: %s\n  远端: %s\n"
+                "传输过程可能出错 (网络抖动/磁盘故障), 请重试; 反复失败建议重新下载镜像包"
+                % (local_hash, remote_hash)
+            )
+        self.log("镜像包完整性校验通过 (sha256 一致)", "ok")
 
     # ------------------------------------------------------------ compose
 
