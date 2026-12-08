@@ -116,12 +116,10 @@ class RemoteHost:
 ```python
 class DockerError(RuntimeError): ...
 
-# 模块级工具: 镜像包完整性与元信息
+# 模块级工具: 镜像包元信息
 def peek_tar(local_tar) -> TarPeekInfo(repo_tag, architecture)
     # 读 manifest.json + config; 非 tar 包抛 DockerError (上传前拦截);
     # 无 manifest 的老格式返回 (None, None) 不阻断
-def sha256_file(path) -> str          # 分块 SHA-256
-def parse_sha256_text(text) -> str|None  # 解析 sha256sum 输出 / .sha256 文件
 def normalize_arch(arch) -> str|None  # x86_64->amd64, aarch64->arm64 ...
 
 class DockerOps:
@@ -136,9 +134,8 @@ class DockerOps:
                    idle_interval=5.0) -> CommandResult   # 退出码 0 为成功
         # 流式输出 + 静默心跳; 远端超时(RemoteError)转为退出码 1 的友好结果(网络不可达提示)
     def load_tar(self, svc, local_tar, image, remote_dir, on_progress=None) -> None
-        # 上传 tar -> 执行机 sha256sum 对比(不一致报错并清理, 无 sha256sum 告警跳过)
-        # -> docker load (diffID/checksum/EOF 类报错翻译为 "重新下载" 指引)
-        # -> image_exists 校验 -> 清理
+        # 上传 tar -> docker load (失败时 docker 原始报错直接透传)
+        # -> image_exists 校验 -> 清理; 不做 sha256 一致性校验 (镜像包可能更新)
     def compose_up(self, remote_dir, on_line=None) -> CommandResult
     def compose_ps(self, remote_dir) -> CommandResult
     def compose_down(self, remote_dir) -> CommandResult
@@ -215,7 +212,7 @@ class DeployPipeline:
           ├─ 是 ──► offline_tars[svc] 已选?
           │         ├─ 是 ──► peek_tar 预检 (无效包立即失败, 不上传)
           │         │        → 架构比对 (包 vs 执行机 uname -m, 不符弹窗确认)
-          │         │        → 上传 tar (进度) → 远端 sha256 对比 → docker load
+          │         │        → 上传 tar (进度) → docker load
           │         │        → 校验镜像出现 → 完成 (绝不 pull)
           │         └─ 否 ──► 失败: 提示选择镜像包或切换联网模式
           └─ 否 ──► 界面是否预选本地镜像包 (offline_tars[svc], 兼容旧配置)?
@@ -256,7 +253,7 @@ class DeployPipeline:
 - **整体布局**: 两列 — 左列 (SSH 连接区 + 部署配置区) 放入 Canvas + 垂直滚动条的滚动容器, 小屏幕下内容放不下时鼠标滚轮滑动 (指针在左列区域内才接管滚轮, 不干扰日志区); 右列为步骤面板 + 日志区; 操作按钮横跨底部; 初始窗口 1080x680, 最小 900x620;
 
 - **SSH 连接区**: 主机/端口/用户名/密码(显示密码切换) + `连接测试`/`断开` + 连接状态;连接成功后保存主机/端口/用户名(密码不保存)到用户目录 JSON,下次自动回填;
-- **部署配置区**: 镜像获取方式单选(联网: 自动 docker pull / 离线: 导入本地镜像包, `_apply_image_mode` 互斥切换 — 联网显示镜像名输入, 离线显示镜像包选择与可点击下载链接 IMAGE_DOWNLOAD_URLS;端口常显)、部署目录(用户自配置,附用途说明提示;连接后显示实际绝对路径与磁盘剩余空间,输入框失焦时后台刷新;旁挂 **浏览…** 按钮打开 `RemoteDirBrowser` 远端目录浏览器,未连接时先用当前凭据连接,选择/新建目录后回填并刷新磁盘信息)、vLLM 目标输入行(一个服务一个输入框,"+ 添加服务"/"✕" 增删,失焦即时校验并标红;格式提示: 推荐 ip:port,兼容 http://ip:port 与 http://ip:port/v1,统一经 normalize_target 归一化)、自定义面板列表(添加/移除,添加时即时校验并列出标题);模式与镜像包路径持久化到 JSON;选包预检 (`_on_pick_tar`): peek_tar 读包内镜像名+架构并显示、旁挂 .sha256 本地校验、无效包弹窗拒绝;
+- **部署配置区**: 镜像获取方式单选(联网: 自动 docker pull / 离线: 导入本地镜像包, `_apply_image_mode` 互斥切换 — 联网显示镜像名输入, 离线显示镜像包选择与可点击下载链接 IMAGE_DOWNLOAD_URLS;端口常显)、部署目录(用户自配置,附用途说明提示;连接后显示实际绝对路径与磁盘剩余空间,输入框失焦时后台刷新;旁挂 **浏览…** 按钮打开 `RemoteDirBrowser` 远端目录浏览器,未连接时先用当前凭据连接,选择/新建目录后回填并刷新磁盘信息)、vLLM 目标输入行(一个服务一个输入框,"+ 添加服务"/"✕" 增删,失焦即时校验并标红;格式提示: 推荐 ip:port,兼容 http://ip:port 与 http://ip:port/v1,统一经 normalize_target 归一化)、自定义面板列表(添加/移除,添加时即时校验并列出标题);模式与镜像包路径持久化到 JSON;选包预检 (`_on_pick_tar`): peek_tar 读包内镜像名+架构并显示、无效包弹窗拒绝 (不做 sha256 一致性校验 — 镜像包可能随下载站更新);
 - **远端目录浏览器 (`ui/browse.py`)**: Toplevel 模态对话框 — 子目录列表(双击/回车进入, `return "break"` 阻止事件冒泡)、路径栏跳转(`~`/相对路径基于 home 解析并 normpath, 失败提示并还原)、上级、新建文件夹(`mkdir -p`, 拒绝含 `/`、`.`/`..`、`-` 开头的名字); 初始目录不存在时逐级回退到可列出的祖先; 确定回调返回绝对路径, 取消不改状态;
 - **步骤面板**: 8 行步骤,状态图标 `○ 待执行 / ● 进行中 / ✓ 完成 / ✗ 失败 / − 跳过`,当前步骤行显示实时详情文本;底部总进度条;
 - **操作区**: `开始部署`、`卸载…`、`打开 Grafana 面板`(部署成功后启用,`webbrowser.open`)、`清空日志`、`导出日志`;成功后同时自动打开浏览器并记录日志;
@@ -294,5 +291,5 @@ DT 运行: `python -m pytest tests/ -v`(根目录)。CI: `ci/run-tests.yml` 在 
 - **PyInstaller 资源路径**: 入口与包同目录,PyInstaller 依赖分析自动收录 `ucmobs`;资源仍走 `--add-data`(workflow 不变);
 - **`${PWD}` 卷挂载**: 依赖 `cd <dir> && docker compose up` 时 shell 导出 PWD,与 main 分支行为一致;
 - **Grafana 就绪时长**: 首次启动数秒~数十秒,健康检查 90s 超时 + 明确倒计时日志;
-- **大镜像包上传**: SFTP 无断点续传,坏包通过 `docker load` 失败暴露并给出明确错误;上传期间可取消(线程级协作式);
+- **大镜像包上传**: SFTP 无断点续传,坏包通过 `docker load` 失败暴露 (docker 原始报错直接透传, 不做 sha256 一致性校验);上传期间可取消(线程级协作式);
 - **密码安全**: 仅内存持有,不落盘;日志不输出密码。

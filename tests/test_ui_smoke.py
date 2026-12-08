@@ -732,7 +732,7 @@ def test_pick_tar_stores_path_and_collect_uses_it(app, monkeypatch, tmp_path):
     app._apply_image_mode()
 
     app._on_pick_tar("grafana")
-    assert errors == []  # 选包预检 (peek + 旁挂 sha256) 不报错
+    assert errors == []  # 选包预检 (peek) 不报错
     assert app.offline_tars["grafana"] == tar
     assert "grafana_grafana_latest.tar" in app.var_tar_graf.get()
     assert "amd64" in app.var_tar_graf.get()
@@ -763,44 +763,6 @@ def test_pick_tar_rejects_invalid_package(app, monkeypatch, tmp_path):
     assert errors and errors[0][0] == "镜像包无效"
     assert "prometheus" not in app.offline_tars
     assert app.var_tar_prom.get() == ""
-
-
-def test_pick_tar_rejects_failed_sidecar_sha256(app, monkeypatch, tmp_path):
-    """旁挂 .sha256 与文件内容不一致: 拒绝 (下载站校验文件实测)."""
-    tar = _docker_tar(tmp_path, "grafana.tar", size_kb=16)
-    (tmp_path / "grafana.tar.sha256").write_text(
-        "0" * 64 + "  grafana.tar\n", encoding="utf-8")
-    errors = []
-    monkeypatch.setattr(app_mod.messagebox, "showerror",
-                        lambda title, msg: errors.append((title, msg)))
-    monkeypatch.setattr(app_mod.filedialog, "askopenfilename", lambda **_kw: tar)
-    app.var_offline.set(True)
-    app._apply_image_mode()
-
-    app._on_pick_tar("grafana")
-    assert errors and errors[0][0] == "镜像包校验失败"
-    assert "grafana" not in app.offline_tars
-
-
-def test_pick_tar_accepts_matching_sidecar_sha256(app, monkeypatch, tmp_path):
-    """旁挂 .sha256 匹配: 通过并入库, 日志出现校验通过."""
-    import hashlib
-    tar = _docker_tar(tmp_path, "grafana.tar", size_kb=16)
-    digest = hashlib.sha256(open(tar, "rb").read()).hexdigest()
-    (tmp_path / "grafana.tar.sha256").write_text(
-        "%s  grafana.tar\n" % digest, encoding="utf-8")
-    errors = []
-    monkeypatch.setattr(app_mod.messagebox, "showerror",
-                        lambda title, msg: errors.append((title, msg)))
-    monkeypatch.setattr(app_mod.filedialog, "askopenfilename", lambda **_kw: tar)
-    app.var_offline.set(True)
-    app._apply_image_mode()
-
-    app._on_pick_tar("grafana")
-    _flush(app)
-    assert errors == []
-    assert app.offline_tars["grafana"] == tar
-    assert "sha256 校验通过" in app.txt_log.get("1.0", "end")
 
 
 def test_offline_deploy_requires_tars(app, monkeypatch, tmp_path, no_dialogs):

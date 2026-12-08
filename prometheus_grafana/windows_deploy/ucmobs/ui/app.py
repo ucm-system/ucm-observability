@@ -25,8 +25,7 @@ from ..core.dashboards import validate_dashboard_file
 from ..core.deploy import (DeployConfig, DeployEvents, DeployPipeline,
                            Interaction, UninstallFlow, format_free_mb,
                            normalize_target, resolve_deploy_dir)
-from ..core.docker import (DockerError, DockerOps, parse_sha256_text,
-                           peek_tar, sha256_file)
+from ..core.docker import DockerError, DockerOps, peek_tar
 from ..core.remote import RemoteHost
 from ..resources import compose_defaults
 from .browse import RemoteDirBrowser
@@ -862,48 +861,11 @@ class DeployApp(tk.Tk):
         except DockerError as exc:
             messagebox.showerror("镜像包无效", "%s\n\n文件: %s" % (exc, path))
             return
-        # 旁挂 .sha256 文件 (下载站常见) 存在时本地校验
-        sidecar_error = self._check_tar_sidecar_sha256(path)
-        if sidecar_error:
-            messagebox.showerror(
-                "镜像包校验失败",
-                "镜像包 sha256 校验未通过: %s\n\n请重新下载镜像包后再选择."
-                % sidecar_error)
-            return
         # 真正保存路径, 部署时直接使用 (不再仅作展示)
         self._set_tar_path(svc, path, architecture=info.architecture)
         self.log("已选择 %s 离线镜像包: %s" % (svc, path))
-        self.log("包内镜像: %s (架构: %s); 部署上传后将再次做远端 sha256 校验"
+        self.log("包内镜像: %s (架构: %s)"
                  % (info.repo_tag or "未知", info.architecture or "未知"))
-
-    def _check_tar_sidecar_sha256(self, path: str):
-        """检查镜像包旁挂的 .sha256 校验文件 (modelscope 下载站提供).
-
-        返回 None 表示通过 (或无校验文件); 否则返回错误描述.
-        """
-        candidates = [path + ".sha256"]
-        root, ext = os.path.splitext(path)
-        if ext:
-            candidates.append(root + ".sha256")
-        sidecar = next((c for c in candidates if os.path.isfile(c)), None)
-        if not sidecar:
-            return None
-        try:
-            with open(sidecar, "r", encoding="utf-8", errors="replace") as fh:
-                expected = parse_sha256_text(fh.read())
-            if not expected:
-                self.log("旁挂 .sha256 文件内容无法解析, 跳过本地校验: %s" % sidecar,
-                         "warn")
-                return None
-            actual = sha256_file(path)
-            if actual != expected:
-                return ("校验文件 %s 中记录的哈希与文件实际内容不一致\n"
-                        "  期望: %s\n  实际: %s" % (sidecar, expected, actual))
-            self.log("镜像包 sha256 校验通过 (%s)" % sidecar, "ok")
-            return None
-        except OSError as exc:
-            self.log("读取 .sha256 校验文件失败, 跳过本地校验: %s" % exc, "warn")
-            return None
 
     # ------------------------------------------------------------ 自定义面板
 
