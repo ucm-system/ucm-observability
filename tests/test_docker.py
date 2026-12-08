@@ -106,6 +106,26 @@ def test_image_exists_false_on_empty():
     assert docker.image_exists("prom/prometheus") is False
 
 
+def test_image_arch_parses_inspect_output():
+    docker, client = make_docker(
+        handlers={"docker image inspect": FakeExec(out="linux/arm64\n")})
+    assert docker.image_arch("grafana/grafana:latest") == "arm64"
+    assert "docker image inspect --format" in client.commands[0]
+
+
+def test_image_arch_normalizes_and_handles_failure():
+    # uname 写法 (aarch64) 归一化为 arm64
+    docker, _ = make_docker(
+        handlers={"docker image inspect": FakeExec(out="linux/aarch64\n")})
+    assert docker.image_arch("x") == "arm64"
+    # inspect 失败 / 输出为空 -> None (上层跳过校验)
+    docker, _ = make_docker(
+        handlers={"docker image inspect": FakeExec(code=1, err="No such image")})
+    assert docker.image_arch("x") is None
+    docker, _ = make_docker(handlers={"docker image inspect": FakeExec(out="")})
+    assert docker.image_arch("x") is None
+
+
 def test_image_id_returns_first():
     docker, _ = make_docker(handlers={"docker images": FakeExec(out="sha256:abcd1234\n")})
     assert docker.image_id("grafana/grafana") == "sha256:abcd1234"

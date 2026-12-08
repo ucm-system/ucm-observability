@@ -413,11 +413,46 @@ class DeployPipeline:
             summary.append("%s: %s" % (svc, self._ensure_image(step, svc)))
         return "; ".join(summary)
 
+    def _check_image_arch(self, step: StepInfo, svc: str, image: str):
+        """在线路径镜像架构校验 (已存在 / pull 后), 与离线包路径的清单校验对齐.
+
+        执行机上现存的镜像可能是别处导入/错误镜像源拉取的, 实际架构与
+        执行机 CPU 不符时启动即崩 (或执行报 exec format error); 无法读取
+        架构时跳过校验 (不阻断部署).
+        """
+        if not self._remote_arch:
+            return
+        arch = self.docker.image_arch(image)
+        if not arch:
+            self.log("[%s] 无法读取镜像 %s 的架构信息, 跳过架构校验"
+                     % (svc, image), "warn")
+            return
+        if arch == self._remote_arch:
+            self.log("[%s] 镜像架构匹配: %s (%s)" % (svc, image, arch))
+            return
+        ok = self.interaction.confirm(
+            "镜像架构不匹配",
+            "镜像 %s 在执行机上的实际架构为 %s, 与执行机 CPU 架构 (%s) 不符.\n\n"
+            "架构不符的镜像通常无法运行 (启动即崩溃或健康检查失败).\n"
+            "建议检查镜像源是否按执行机架构提供镜像 (如显式指定带架构后缀的 tag).\n"
+            "是否仍要使用该镜像继续部署?"
+            % (image, arch, self._remote_arch),
+        )
+        if not ok:
+            raise DeployFailed(
+                "镜像 %s 架构 (%s) 与执行机 CPU 架构 (%s) 不匹配: "
+                "请改用 %s 架构的镜像" % (image, arch, self._remote_arch,
+                                          self._remote_arch)
+            )
+        self.log("[%s] 用户选择继续使用架构不匹配的镜像 (%s, 执行机 %s)"
+                 % (svc, image, self._remote_arch), "warn")
+
     def _ensure_image(self, step: StepInfo, svc: str) -> str:
         image = self._images[svc]
         self._progress(step, "[%s] 检查镜像 %s ..." % (svc, image))
         if self.docker.image_exists(image):
             self._progress(step, "[%s] 镜像已存在, 跳过下载" % svc)
+            self._check_image_arch(step, svc, image)
             return image
 
         preselected = self.config.offline_tars.get(svc)
@@ -445,6 +480,7 @@ class DeployPipeline:
         self._progress(step, "[%s] 镜像 %s 不存在, 自动 docker pull ..." % (svc, image))
         result = self._pull(step, image)
         if result.code == 0 and self.docker.image_exists(image):
+            self._check_image_arch(step, svc, image)
             return image
 
         reason = excerpt(result.out or "无输出")
@@ -456,6 +492,7 @@ class DeployPipeline:
                 self.log("[%s] 重试 docker pull (第 %d 次) ..." % (svc, attempt))
                 result = self._pull(step, image)
                 if result.code == 0 and self.docker.image_exists(image):
+                    self._check_image_arch(step, svc, image)
                     return image
                 reason = excerpt(result.out or "无输出")
                 continue
