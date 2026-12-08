@@ -736,11 +736,45 @@ def test_pipeline_grafana_never_ready_fails_health():
     events = EventRecorder()
     cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
                        health_timeout=0.3)
-    pipeline, _, _, _ = build_pipeline(handlers=handlers, events=events, config=cfg)
+    pipeline, _, client, _ = build_pipeline(handlers=handlers, events=events, config=cfg)
     result = pipeline.run()
     assert result.ok is False
     assert "健康检查超时" in result.message
+    # 容器仍在运行 (ps 两次都是 Up) -> 报错文案指向"启动慢"而非"崩溃"
+    assert "容器均在运行" in result.message
     assert any("等待 Grafana 就绪" in msg for _k, msg in events.progress)
+    # 超时时额外抓取 grafana 专属日志, 便于排障
+    commands = "\n".join(client.commands)
+    assert "docker compose logs --tail=80 grafana" in commands
+
+
+def test_pipeline_grafana_timeout_containers_crashed_distinguishes_message():
+    """超时后 ps 复查发现容器已退出: 文案应指向"疑似崩溃"而非"启动慢"."""
+    handlers = base_handlers()
+    handlers["curl"] = FakeExec(out="000")
+    del handlers["docker compose ps"]  # 两次 ps 改由 execs 队列依次应答
+    events = EventRecorder()
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       health_timeout=0.3)
+    ps_up = FakeExec(out=PS_OK)
+    ps_down = FakeExec(
+        out="NAME IMAGE STATUS\n"
+            "prometheus_server prom/prometheus Exited (1) 5s ago\n"
+            "grafana_server grafana/grafana Restarting (1) 3s ago\n")
+    execs = [
+        FakeExec(), FakeExec(), FakeExec(),           # df + mkdir x3
+        FakeExec(), FakeExec(), FakeExec(),           # (继续 mkdir) + chown x2
+        ps_up,                                         # 健康检查第一次 ps: 全 Up
+        FakeExec(), FakeExec(),                        # 超时后 compose logs (all/grafana)
+        ps_down,                                       # 超时后复查 ps: 已退出
+    ]
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, execs=execs,
+                                       events=events, config=cfg)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "健康检查超时" in result.message
+    assert "疑似崩溃" in result.message
+    assert "容器均在运行" not in result.message
 
 
 # ------------------------------------------------------------ 取消

@@ -401,6 +401,12 @@ def test_compose_logs_command():
     assert "logs --tail=50" in client.commands[0]
 
 
+def test_compose_logs_service_filter():
+    docker, client = make_docker(handlers={"logs": FakeExec(out="(grafana only)\n")})
+    docker.compose_logs("/srv/ucm", tail=80, service="grafana")
+    assert client.commands[0].endswith("logs --tail=80 grafana")
+
+
 # ------------------------------------------------------------ 目录
 
 

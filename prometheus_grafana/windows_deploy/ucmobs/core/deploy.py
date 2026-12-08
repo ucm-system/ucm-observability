@@ -120,7 +120,7 @@ class DeployConfig:
     custom_dashboards: List[str] = field(default_factory=list)
     offline_mode: bool = False
     offline_tars: Dict[str, str] = field(default_factory=dict)
-    health_timeout: float = 90.0
+    health_timeout: float = 300.0
 
 
 @dataclass
@@ -652,7 +652,25 @@ class DeployPipeline:
             if logs.out.strip():
                 self.log("---- docker compose logs ----", "error")
                 self.log(logs.out.strip(), "error")
-            raise DeployFailed("Grafana 健康检查超时, 服务未就绪, 详见日志")
+            grafana_logs = self.docker.compose_logs(self._remote_dir, tail=80,
+                                                    service="grafana")
+            if grafana_logs.out.strip():
+                self.log("---- docker compose logs grafana ----", "error")
+                self.log(grafana_logs.out.strip(), "error")
+            # 超时后区分两种情况: 容器还在运行 -> 多半是首次启动建库慢;
+            # 容器已退出/重启 -> 崩溃, 提示语不同
+            ps_again = self.docker.compose_ps(self._remote_dir)
+            if self.docker.all_containers_up(ps_again.out):
+                raise DeployFailed(
+                    "Grafana 健康检查超时 (%.0fs): 容器均在运行但 Grafana 尚未应答 — "
+                    "首次启动建库较慢 (NFS/慢磁盘常见), 稍候通常即可就绪, "
+                    "可用浏览器访问 Grafana 面板确认; 详见日志"
+                    % self.config.health_timeout
+                )
+            raise DeployFailed(
+                "Grafana 健康检查超时 (%.0fs), 且容器已退出或重启中 "
+                "(疑似崩溃, 而非启动慢), 详见日志" % self.config.health_timeout
+            )
         return "Prometheus 与 Grafana 均已就绪"
 
     def _step_done(self, step: StepInfo) -> str:

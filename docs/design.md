@@ -142,7 +142,7 @@ class DockerOps:
     def compose_logs(self, remote_dir, tail=200) -> CommandResult
     def listening_ports(self) -> set[int]          # ss/netstat 解析
     def published_ports(self) -> set[int]          # docker ps 端口解析
-    def wait_grafana_ready(self, port, timeout=90, interval=3, on_poll=None) -> bool
+    def wait_grafana_ready(self, port, timeout=300, interval=3, on_poll=None) -> bool
         # 远端 curl /api/health 轮询; curl 缺失则回退 compose ps 状态
 ```
 
@@ -235,7 +235,7 @@ class DeployPipeline:
 | 4 | config | 生成配置 | 本地暂存: 按目标生成 prometheus.yml、改写 compose(镜像/端口/持久化/自启/指标保留上限)、收集面板(内置+自定义) | `生成 prometheus.yml: 2 个采集目标`、`面板 7 个: 内置 5 + 自定义 2` |
 | 5 | upload | 上传文件 | 创建并放行数据目录写权限 (chown 给镜像容器内用户, 非 root 登录回退 chmod), SFTP 上传暂存目录(逐文件进度) | `放行数据目录写权限 ...`、`上传 dashboards/grafana_vllm.json` |
 | 6 | start | 启动服务 | `docker compose up -d --force-recreate`(流式输出; 重新部署也强制重建容器 — 应用新上传的 prometheus.yml, 并避开旧容器约 60s 的重启退避窗口) | compose 输出逐行入日志 |
-| 7 | health | 健康检查 | compose ps 校验 + Grafana `/api/health` 轮询(最长 90s) | `等待 Grafana 就绪 (3/30)...`、`Grafana 已就绪` |
+| 7 | health | 健康检查 | compose ps 校验 + Grafana `/api/health` 轮询(默认 300s, NFS/慢磁盘首次启动留足时间); 超时后复查 ps 区分"启动慢"与"崩溃"并加抓 grafana 专属日志 | `等待 Grafana 就绪 (3/100)...`、`Grafana 已就绪` |
 | 8 | done | 部署完成 | 汇总: URL、账号、目录 | `Grafana: http://10.0.0.5:3000  账号 admin/admin` |
 
 失败处理: 任一步骤异常 → 该步骤标记失败(✗ + 错误摘要),后续步骤标记跳过,日志输出完整错误;`start`/`health` 失败时自动附带 `compose logs` 尾部输出辅助排障。取消: 每步开始与长操作内部检查 `cancel` 事件。
@@ -291,6 +291,6 @@ DT 运行: `python -m pytest tests/ -v`(根目录)。CI: `ci/run-tests.yml` 在 
 
 - **PyInstaller 资源路径**: 入口与包同目录,PyInstaller 依赖分析自动收录 `ucmobs`;资源仍走 `--add-data`(workflow 不变);
 - **`${PWD}` 卷挂载**: 依赖 `cd <dir> && docker compose up` 时 shell 导出 PWD,与 main 分支行为一致;
-- **Grafana 就绪时长**: 首次启动数秒~数十秒,健康检查 90s 超时 + 明确倒计时日志;
+- **Grafana 就绪时长**: 首次启动数秒~数十秒; 部署目录在 NFS/慢磁盘上首次建库可能超过数分钟, 健康检查默认 300s 超时; 超时后复查 compose ps — 容器仍在运行则判定为启动慢(提示稍候访问), 已退出则判定为崩溃; 无论哪种都附 grafana 专属日志 (`logs --tail=80 grafana`) 辅助排障;
 - **大镜像包上传**: SFTP 无断点续传,坏包通过 `docker load` 失败暴露 (docker 原始报错直接透传, 不做 sha256 一致性校验);上传期间可取消(线程级协作式);
 - **密码安全**: 仅内存持有,不落盘;日志不输出密码。

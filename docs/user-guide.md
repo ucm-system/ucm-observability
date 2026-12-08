@@ -93,7 +93,7 @@ pythonw deploy_client.pyw     # 或双击 deploy_client.pyw
 | 4 | 生成配置 | 按填写的 vLLM 地址生成 `prometheus.yml`, 按镜像/端口改写 `docker-compose.yaml` (含数据保留上限), 收集内置+自定义面板 | 一般为面板 JSON 无效, 按日志提示修改文件 |
 | 5 | 上传文件 | 把配置/面板/编排文件上传到执行机部署目录 | 检查磁盘空间与目录权限 |
 | 6 | 启动服务 | 远程执行 `docker compose up -d --force-recreate`(强制重建容器, 新配置立即生效) | 日志会附上 `docker compose logs` 输出, 定位失败原因 |
-| 7 | 健康检查 | 确认容器全部运行, 轮询 Grafana `/api/health` 直到就绪 | 查看日志中的 compose 输出; 常见为镜像架构不符或端口映射被占用 |
+| 7 | 健康检查 | 确认容器全部运行, 轮询 Grafana `/api/health` 直到就绪 (默认最长 300s) | 超时后日志会区分"容器在运行但启动慢"与"容器已崩溃"并附 grafana 专属日志; 首次启动建库慢常见于 NFS/慢磁盘部署目录 |
 | 8 | 部署完成 | 输出访问地址汇总, 自动打开浏览器 | — |
 
 任一步失败时, 该步标红并停止, 后续步骤标记 "已跳过"; 可修改配置后重新点击 "开始部署" (已存在的镜像与数据目录会被复用, 不会重复下载)。
@@ -153,7 +153,19 @@ pythonw deploy_client.pyw     # 或双击 deploy_client.pyw
 选包时界面会显示包内镜像的架构 (amd64/arm64); 部署前会与执行机 CPU 架构 (`uname -m`) 比对, 不一致时弹窗警告 — 架构不符的镜像通常无法运行 (例如 x86 机器导入 arm64 包)。确认继续也会照常导入, 但建议按执行机架构下载对应包。
 
 **Q: 健康检查超时 (Grafana 未就绪)?**
-查看日志里的 `docker compose logs` 输出。常见原因: 镜像架构不匹配 (x86 机器导入了 arm64 包), 或端口映射冲突。
+工具会先确认容器都在运行, 再轮询 Grafana `/api/health` (默认最长 300 秒)。超时后日志会区分两种情况:
+
+- **容器均在运行但 Grafana 尚未应答** — 多半是首次启动建库慢: Grafana 第一次启动要在数据目录创建 sqlite 数据库并跑迁移, 部署目录在 **NFS/慢磁盘** 上可能需要数分钟 (Prometheus 日志里的 `fs_type=NFS_SUPER_MAGIC` 告警即此情况)。通常稍候即可, 在执行机上验证:
+
+  ```bash
+  curl -s -o /dev/null -w '%{http_code}\n' --max-time 5 http://127.0.0.1:3000/api/health
+  docker compose logs --tail=50 grafana
+  ```
+
+  返回 `200` 即已就绪, 直接访问面板即可;
+- **容器已退出或重启中** — 疑似崩溃 (镜像架构不符、端口冲突等), 查看日志里的 `docker compose logs` 与 grafana 专属日志输出。
+
+> 注意: Prometheus 官方**不支持 NFS** 存储 TSDB (有数据损坏风险), 建议把部署目录改到本地盘 (如 `/data/ucm-observability`) 后重新部署。
 
 **Q: 容器反复重启, 日志里有 permission denied?**
 数据目录 `prom-data`/`grafana-data` 是 bind mount, 必须允许**容器内用户**写入: Prometheus 官方镜像内是 `nobody` (uid 65534), Grafana 官方镜像内是 `grafana` (uid 472), 与 SSH 登录用户 (通常 root) 不同。部署工具已在上传步骤自动 `chown` 放行; 若是手工部署或旧版本部署的残留, 在执行机上执行:
