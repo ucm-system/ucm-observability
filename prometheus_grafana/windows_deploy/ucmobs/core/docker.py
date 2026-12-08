@@ -329,8 +329,13 @@ class DockerOps:
         return self.host.run_stream(self._in_dir(remote_dir, "down"),
                                     timeout=300, on_line=on_line)
 
-    def compose_logs(self, remote_dir: str, tail: int = 200) -> CommandResult:
-        return self.host.run(self._in_dir(remote_dir, "logs --tail=%d" % tail), timeout=120)
+    def compose_logs(self, remote_dir: str, tail: int = 200,
+                     service: Optional[str] = None) -> CommandResult:
+        """compose 日志; service 指定时只取该服务 (定位超时/崩溃时聚焦)."""
+        sub = "logs --tail=%d" % tail
+        if service:
+            sub += " " + shlex.quote(service)
+        return self.host.run(self._in_dir(remote_dir, sub), timeout=120)
 
     @staticmethod
     def all_containers_up(ps_text: str) -> bool:
@@ -453,7 +458,7 @@ class DockerOps:
         )
         return result.code == 0
 
-    def wait_grafana_ready(self, port: int, timeout: float = 90.0, interval: float = 3.0,
+    def wait_grafana_ready(self, port: int, timeout: float = 300.0, interval: float = 3.0,
                            on_poll: Optional[Callable[[int, float], None]] = None) -> bool:
         """轮询远端 Grafana /api/health 直至 200 或超时; 支持取消."""
         url = "http://127.0.0.1:%d/api/health" % port
