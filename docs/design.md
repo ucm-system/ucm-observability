@@ -72,12 +72,13 @@
 |------|------|------|--------|
 | 入口 | `deploy_client.pyw` | 启动 GUI | 保持 main 分支入口路径不变 → workflow 无需修改即可构建 |
 | 资源 | `ucmobs/resources.py` | 资源定位(源码/冻结两种模式);解析 compose 默认值(镜像、端口) | `sys._MEIPASS` / 相对仓库目录 |
-| 远程执行 | `ucmobs/core/remote.py` | `RemoteHost`: SSH 连接、命令执行(阻塞/流式)、SFTP 上传(文件/目录,带进度回调) | 构造器注入 `client_factory` 便于测试;流式输出供 pull/load 实时日志 |
+| 远程执行 | `ucmobs/core/remote.py` | `RemoteHost`: SSH 连接、命令执行(阻塞/流式)、SFTP 上传(文件/目录,带进度回调)、远端目录列表/创建 | 构造器注入 `client_factory` 便于测试;流式输出供 pull/load 实时日志 |
 | Docker 操作 | `ucmobs/core/docker.py` | `DockerOps`: docker/compose 检测、镜像存在性/ID、pull、tar 上传+load、compose up/ps/down/logs、端口占用、Grafana 健康轮询 | 只依赖 `run`/`run_stream`/`upload_file` 抽象,DT 用 FakeRemote |
 | 面板 | `ucmobs/core/dashboards.py` | 面板 JSON 校验/归一化(解包 export 包装)/收集(内置+自定义)/写出、文件名去重 | 选择时即时校验 + 部署时防御性再校验 |
 | 部署流水线 | `ucmobs/core/deploy.py` | `DeployPipeline`: 8 步编排、步骤事件、交互钩子、取消、结果对象;配置暂存目录生成 | 纯编排,不含 SSH 细节 |
 | 步骤面板 | `ucmobs/ui/steps.py` | `StepPanel` ttk 组件: 步骤行(序号/标题/状态图标/详情) + 总进度条 | 独立组件便于复用与冒烟测试 |
 | 主窗口 | `ucmobs/ui/app.py` | 连接区/配置区/步骤面板/日志区/操作按钮;线程安全的日志与交互;连接信息持久化 | 部署在工作线程执行,`after()` 编组 UI 更新 |
+| 远端目录浏览 | `ucmobs/ui/browse.py` | `RemoteDirBrowser` 对话框: 子目录列表/双击进入/路径跳转/上级/新建文件夹, 供部署目录选择 | 只依赖 `remote.list_dir`/`make_dir`; 确定回调回填绝对路径 |
 
 ## 4. 核心接口定义
 
@@ -104,6 +105,10 @@ class RemoteHost:
         # progress(transferred, total) — SFTP callback, 内部节流由调用方决定
     def upload_dir(self, local_dir, remote_dir, file_progress=None)
         # 递归上传, 自动 mkdir -p
+    def list_dir(self, path, timeout=30) -> list[str]
+        # ls -1p, 只返回子目录名 (过滤文件); 失败抛 RemoteError (供 UI 目录浏览器展示原因)
+    def make_dir(self, path, timeout=30)
+        # mkdir -p 创建远端目录 (已存在不报错); 失败抛 RemoteError
 ```
 
 ### 4.2 Docker 操作 (`core/docker.py`)
@@ -251,7 +256,8 @@ class DeployPipeline:
 - **整体布局**: 两列 — 左列 (SSH 连接区 + 部署配置区) 放入 Canvas + 垂直滚动条的滚动容器, 小屏幕下内容放不下时鼠标滚轮滑动 (指针在左列区域内才接管滚轮, 不干扰日志区); 右列为步骤面板 + 日志区; 操作按钮横跨底部; 初始窗口 1080x680, 最小 900x620;
 
 - **SSH 连接区**: 主机/端口/用户名/密码(显示密码切换) + `连接测试`/`断开` + 连接状态;连接成功后保存主机/端口/用户名(密码不保存)到用户目录 JSON,下次自动回填;
-- **部署配置区**: 镜像获取方式单选(联网: 自动 docker pull / 离线: 导入本地镜像包, `_apply_image_mode` 互斥切换 — 联网显示镜像名输入, 离线显示镜像包选择与可点击下载链接 IMAGE_DOWNLOAD_URLS;端口常显)、部署目录(用户自配置,附用途说明提示;连接后显示实际绝对路径与磁盘剩余空间,输入框失焦时后台刷新)、vLLM 目标输入行(一个服务一个输入框,"+ 添加服务"/"✕" 增删,失焦即时校验并标红;格式提示: 推荐 ip:port,兼容 http://ip:port 与 http://ip:port/v1,统一经 normalize_target 归一化)、自定义面板列表(添加/移除,添加时即时校验并列出标题);模式与镜像包路径持久化到 JSON;选包预检 (`_on_pick_tar`): peek_tar 读包内镜像名+架构并显示、旁挂 .sha256 本地校验、无效包弹窗拒绝;
+- **部署配置区**: 镜像获取方式单选(联网: 自动 docker pull / 离线: 导入本地镜像包, `_apply_image_mode` 互斥切换 — 联网显示镜像名输入, 离线显示镜像包选择与可点击下载链接 IMAGE_DOWNLOAD_URLS;端口常显)、部署目录(用户自配置,附用途说明提示;连接后显示实际绝对路径与磁盘剩余空间,输入框失焦时后台刷新;旁挂 **浏览…** 按钮打开 `RemoteDirBrowser` 远端目录浏览器,未连接时先用当前凭据连接,选择/新建目录后回填并刷新磁盘信息)、vLLM 目标输入行(一个服务一个输入框,"+ 添加服务"/"✕" 增删,失焦即时校验并标红;格式提示: 推荐 ip:port,兼容 http://ip:port 与 http://ip:port/v1,统一经 normalize_target 归一化)、自定义面板列表(添加/移除,添加时即时校验并列出标题);模式与镜像包路径持久化到 JSON;选包预检 (`_on_pick_tar`): peek_tar 读包内镜像名+架构并显示、旁挂 .sha256 本地校验、无效包弹窗拒绝;
+- **远端目录浏览器 (`ui/browse.py`)**: Toplevel 模态对话框 — 子目录列表(双击/回车进入, `return "break"` 阻止事件冒泡)、路径栏跳转(`~`/相对路径基于 home 解析并 normpath, 失败提示并还原)、上级、新建文件夹(`mkdir -p`, 拒绝含 `/`、`.`/`..`、`-` 开头的名字); 初始目录不存在时逐级回退到可列出的祖先; 确定回调返回绝对路径, 取消不改状态;
 - **步骤面板**: 8 行步骤,状态图标 `○ 待执行 / ● 进行中 / ✓ 完成 / ✗ 失败 / − 跳过`,当前步骤行显示实时详情文本;底部总进度条;
 - **操作区**: `开始部署`、`卸载…`、`打开 Grafana 面板`(部署成功后启用,`webbrowser.open`)、`清空日志`、`导出日志`;成功后同时自动打开浏览器并记录日志;
 - **日志区**: 彩色级别标签(`[信息]/[成功]/[警告]/[错误]`),步骤头行 `==== 步骤 3/8: 准备镜像 ====`;

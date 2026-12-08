@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import shlex
 import time
 from typing import Callable, List, NamedTuple, Optional
 
@@ -107,6 +108,32 @@ class RemoteHost:
         out = stdout.read().decode("utf-8", "replace")
         err = stderr.read().decode("utf-8", "replace")
         return CommandResult(code, out, err)
+
+    def list_dir(self, path: str, timeout: int = 30) -> List[str]:
+        """列出远端目录下的子目录名 (仅目录, 不含隐藏目录, ls 排序).
+
+        供 UI 目录浏览器使用; 失败 (目录不存在/无权限) 抛 RemoteError.
+        """
+        path = (path or "/").rstrip("/") or "/"
+        result = self.run("ls -1p %s/" % shlex.quote(path), timeout=timeout)
+        if result.code != 0:
+            detail = (result.err or result.out or "").strip()
+            detail = detail.splitlines()[-1] if detail else "退出码 %d" % result.code
+            raise RemoteError("无法读取目录 %s: %s" % (path, detail))
+        return [line.rstrip("/")
+                for line in result.out.splitlines()
+                if line.endswith("/")]
+
+    def make_dir(self, path: str, timeout: int = 30) -> None:
+        """在远端创建目录 (mkdir -p, 允许已存在); 失败抛 RemoteError."""
+        if not path or not path.strip():
+            raise RemoteError("目录名不能为空")
+        path = path.strip()
+        result = self.run("mkdir -p %s" % shlex.quote(path), timeout=timeout)
+        if result.code != 0:
+            detail = (result.err or result.out or "").strip()
+            detail = detail.splitlines()[-1] if detail else "退出码 %d" % result.code
+            raise RemoteError("无法创建目录 %s: %s" % (path, detail))
 
     def run_stream(self, command: str, timeout: int = 600,
                    on_line: Optional[Callable[[str], None]] = None,

@@ -16,6 +16,7 @@ tkinter = pytest.importorskip("tkinter")
 from ucmobs.core.deploy import DeployPipeline, StepInfo
 from ucmobs.core.remote import RemoteHost
 from ucmobs.ui import app as app_mod
+from ucmobs.ui import browse as browse_mod
 from ucmobs.ui.app import DeployApp, UiEvents
 from ucmobs.ui.steps import StepPanel
 
@@ -394,6 +395,227 @@ def test_dir_info_refresh_handles_failure(app):
     app._refresh_dir_info()
     _flush(app)
     assert "解析失败" in app.var_dir_info.get()
+
+
+# ------------------------------------------------------------ 部署目录浏览
+
+
+def _browser(app, execs, home="/root", initial="/root", on_choose=None):
+    """在 app 窗口上挂一个远端目录浏览器 (FIFO 应答 ls/mkdir)."""
+    client = FakeSSHClient(execs=execs)
+    remote = RemoteHost(client_factory=lambda *args: client)
+    remote.connect("10.0.0.5", 22, "root", "pw")
+    dlg = browse_mod.RemoteDirBrowser(app, remote=remote, home=home,
+                                      initial=initial, on_choose=on_choose)
+    return dlg, remote, client
+
+
+def test_browser_lists_subdirectories(app):
+    dlg, _remote, client = _browser(app, [
+        FakeExec(out="bin/\ndata/\nreadme.txt\nsoft\n", code=0),
+    ])
+    try:
+        assert dlg.var_current.get() == "/root"
+        assert list(dlg.lst_dirs.get(0, tk.END)) == ["bin", "data"]
+        assert "2 个子目录" in dlg.var_status.get()
+        assert client.commands[0].startswith("ls -1p ")
+    finally:
+        dlg.destroy()
+
+
+def test_browser_enter_selected_then_up(app):
+    dlg, _remote, _client = _browser(app, [
+        FakeExec(out="data/\n"),        # ls /root
+        FakeExec(out="sub/\n"),         # ls /root/data
+        FakeExec(out="data/\n"),        # ls /root (回上级)
+    ])
+    try:
+        dlg.lst_dirs.selection_set(0)
+        dlg._on_open_selected()
+        assert dlg.current == "/root/data"
+        assert list(dlg.lst_dirs.get(0, tk.END)) == ["sub"]
+
+        dlg._on_up()
+        assert dlg.current == "/root"
+    finally:
+        dlg.destroy()
+
+
+def test_browser_jump_to_typed_path(app):
+    dlg, _remote, _client = _browser(app, [
+        FakeExec(out=""),                # ls /root (空)
+        FakeExec(out="data/\n"),         # ls /srv
+    ])
+    try:
+        dlg.var_current.set("/srv")
+        dlg._on_jump()
+        assert dlg.current == "/srv"
+        assert list(dlg.lst_dirs.get(0, tk.END)) == ["data"]
+    finally:
+        dlg.destroy()
+
+
+def test_browser_jump_failure_shows_error_and_restores(app):
+    dlg, _remote, _client = _browser(app, [
+        FakeExec(out="data/\n"),         # ls /root
+        FakeExec(err="ls: cannot access '/nope': No such file or directory",
+                 code=2),                # ls /nope -> 失败
+    ])
+    try:
+        dlg.var_current.set("/nope")
+        dlg._on_jump()
+        assert dlg.current == "/root"          # 未进入
+        assert dlg.var_current.get() == "/root"  # 路径栏还原
+        assert "无法读取目录" in dlg.var_status.get()
+    finally:
+        dlg.destroy()
+
+
+def test_browser_initial_missing_dir_falls_back_to_parent(app):
+    dlg, _remote, client = _browser(app, [
+        FakeExec(err="ls: cannot access: No such file or directory", code=2),
+        FakeExec(out="data/\n"),        # ls /root 成功
+    ], initial="/root/ucm-observability")
+    try:
+        assert dlg.current == "/root"
+        assert client.commands[0].endswith("/root/ucm-observability/")
+        assert list(dlg.lst_dirs.get(0, tk.END)) == ["data"]
+    finally:
+        dlg.destroy()
+
+
+def test_browser_mkdir_creates_and_enters(app, monkeypatch):
+    monkeypatch.setattr(browse_mod.simpledialog, "askstring",
+                        lambda *a, **kw: "deploy")
+    dlg, _remote, client = _browser(app, [
+        FakeExec(out="data/\n"),        # ls /root
+        FakeExec(code=0),               # mkdir -p /root/deploy
+        FakeExec(out=""),               # ls /root/deploy (空)
+    ])
+    try:
+        dlg._on_mkdir()
+        assert "mkdir -p /root/deploy" in client.commands[1]
+        assert dlg.current == "/root/deploy"
+    finally:
+        dlg.destroy()
+
+
+def test_browser_mkdir_rejects_slash_in_name(app, monkeypatch):
+    monkeypatch.setattr(browse_mod.simpledialog, "askstring",
+                        lambda *a, **kw: "a/b")
+    dlg, _remote, client = _browser(app, [FakeExec(out="data/\n")])
+    try:
+        dlg._on_mkdir()
+        assert "目录名不合法" in dlg.var_status.get()
+        assert len(client.commands) == 1  # 没有执行 mkdir
+    finally:
+        dlg.destroy()
+
+
+def test_browser_confirm_normalizes_path_and_calls_back(app):
+    chosen = []
+    dlg, _remote, _client = _browser(app, [FakeExec(out="data/\n")],
+                                     on_choose=chosen.append)
+    dlg.var_current.set("/data/ucm/")
+    dlg._confirm()
+    assert chosen == ["/data/ucm"]
+    assert not dlg.winfo_exists()
+
+    chosen2 = []
+    dlg2, _r2, _c2 = _browser(app, [FakeExec(out="")], home="/root",
+                              on_choose=chosen2.append)
+    dlg2.var_current.set("~/grafana")
+    dlg2._confirm()
+    assert chosen2 == ["/root/grafana"]  # ~ 基于 home 解析
+
+
+def test_browser_cancel_does_not_call_back(app):
+    chosen = []
+    dlg, _remote, _client = _browser(app, [FakeExec(out="data/\n")],
+                                     on_choose=chosen.append)
+    dlg._cancel()
+    assert chosen == []
+    assert not dlg.winfo_exists()
+
+
+class _SyncThread:
+    """把 threading.Thread 换成同步执行, 保证测试确定性."""
+
+    targets = []
+
+    def __init__(self, target=None, args=(), daemon=None):
+        self._target = target
+        self._args = args
+
+    def start(self):
+        self._target(*self._args)
+
+
+def test_browse_button_wires_dialog_and_writes_back(app, monkeypatch):
+    created = {}
+
+    class StubBrowser:
+        def __init__(self, master, remote, home, initial, on_choose, **kw):
+            created["home"] = home
+            created["initial"] = initial
+            created["remote"] = remote
+            on_choose("/data/ucm-observability")
+
+    monkeypatch.setattr(app_mod, "RemoteDirBrowser", StubBrowser)
+    monkeypatch.setattr(app_mod.threading, "Thread", _SyncThread)
+    monkeypatch.setattr(app_mod, "paramiko", object())
+    monkeypatch.setattr(app_mod, "yaml", object())
+
+    remote, _client = _fake_remote({"echo $HOME": FakeExec(out="/root\n")})
+    app.remote = remote
+    app.var_host.set("10.0.0.5")
+    app.var_user.set("root")
+    app.var_deploy_dir.set("~/ucm-observability")
+
+    app._on_browse_dir()
+    _flush(app)
+
+    assert created["home"] == "/root"
+    assert created["initial"] == "/root/ucm-observability"  # 按当前输入解析
+    assert created["remote"] is remote
+    assert app.var_deploy_dir.get() == "/data/ucm-observability"
+
+
+def test_browse_button_requires_host_and_user(app, monkeypatch):
+    errors = []
+    monkeypatch.setattr(app_mod.messagebox, "showerror",
+                        lambda title, msg: errors.append((title, msg)))
+    started = []
+    monkeypatch.setattr(app_mod.threading, "Thread",
+                        lambda target=None, args=(), daemon=None:
+                        started.append(target) or _SyncThread(target, args))
+    app.var_host.set("")
+    app.var_user.set("root")
+
+    app._on_browse_dir()
+    assert errors and errors[0][0] == "缺少信息"
+    assert started == []  # 未启动任何后台线程
+
+
+def test_browse_connect_failure_notifies(app, monkeypatch):
+    errors = []
+    monkeypatch.setattr(app_mod.messagebox, "showerror",
+                        lambda title, msg: errors.append((title, msg)))
+    monkeypatch.setattr(app_mod.threading, "Thread", _SyncThread)
+    monkeypatch.setattr(app_mod, "paramiko", object())
+    monkeypatch.setattr(app_mod, "yaml", object())
+
+    def _boom(*_args):
+        raise RuntimeError("connection refused")
+
+    app.remote = RemoteHost(client_factory=_boom)  # 未连接且连接必失败
+    app.var_host.set("10.0.0.5")
+    app.var_user.set("root")
+
+    app._on_browse_dir()
+    _flush(app)
+    assert errors and errors[0][0] == "无法浏览目录"
+    assert "connection refused" in errors[0][1]
 
 
 # ------------------------------------------------------------ 事件投递

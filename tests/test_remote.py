@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from ucmobs.core.remote import (NotConnectedError, RemoteHost)
+from ucmobs.core.remote import (NotConnectedError, RemoteError, RemoteHost)
 
 from fakes import FakeExec, FakeSSHClient, FakeSFTP, RecordingFactory
 
@@ -233,6 +233,75 @@ def test_upload_file_without_progress_still_puts(tmp_path):
     host.connect("h", 22, "u", "p")
     host.upload_file(str(local), "/opt/a.yml")
     assert sftp.files["/opt/a.yml"] == b"x: 1"
+
+
+# ------------------------------------------------------------ 目录浏览 (list_dir / make_dir)
+
+
+def test_list_dir_returns_only_subdirectories():
+    client = FakeSSHClient(handlers={
+        "ls -1p": FakeExec(out="bin/\ndata/\nREADME.md\nsoft\n.tmp/\n", code=0)
+    })
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+    # 只有带 / 后缀的行是目录; "soft" (无后缀, 文件或符号链接) 与普通文件被过滤
+    assert host.list_dir("/data") == ["bin", "data", ".tmp"]
+    assert client.commands[0].startswith("ls -1p ")
+
+
+def test_list_dir_empty_directory_returns_empty_list():
+    client = FakeSSHClient(handlers={"ls -1p": FakeExec(out="", code=0)})
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+    assert host.list_dir("/data") == []
+
+
+def test_list_dir_failure_raises_with_detail():
+    client = FakeSSHClient(handlers={
+        "ls -1p": FakeExec(err="ls: cannot access '/nope': No such file or directory\n",
+                           code=2)
+    })
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+    with pytest.raises(RemoteError, match="无法读取目录 /nope"):
+        host.list_dir("/nope")
+
+
+def test_list_dir_permission_denied_message_contains_reason():
+    client = FakeSSHClient(handlers={
+        "ls -1p": FakeExec(err="ls: cannot open directory '/root/x': Permission denied\n",
+                           code=2)
+    })
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+    with pytest.raises(RemoteError, match="Permission denied"):
+        host.list_dir("/root/x")
+
+
+def test_make_dir_runs_mkdir_p():
+    client = FakeSSHClient(handlers={"mkdir": FakeExec(code=0)})
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+    host.make_dir("/data/ucm-observability")
+    assert client.commands == ["mkdir -p /data/ucm-observability"]
+
+
+def test_make_dir_failure_raises():
+    client = FakeSSHClient(handlers={
+        "mkdir": FakeExec(err="mkdir: cannot create directory '/proc/x': "
+                              "Permission denied\n", code=1)
+    })
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+    with pytest.raises(RemoteError, match="无法创建目录 /proc/x.*Permission denied"):
+        host.make_dir("/proc/x")
+
+
+def test_make_dir_rejects_empty_path():
+    host, _ = make_host(FakeSSHClient())
+    host.connect("h", 22, "u", "p")
+    with pytest.raises(RemoteError, match="不能为空"):
+        host.make_dir("   ")
 
 
 def test_upload_dir_walks_sorted_and_reports_each_file(tmp_path):
