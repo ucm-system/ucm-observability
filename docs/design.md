@@ -233,7 +233,7 @@ class DeployPipeline:
 | 2 | env | 检查环境 | docker 版本、compose 检测、CPU 架构(uname -m, 供镜像包比对)、部署目录解析、磁盘剩余空间检查(不足 2GB 需确认)、端口占用检测(冲突需确认) | `docker 27.0.3 已安装`、`执行机 CPU 架构: amd64`、`部署目录所在磁盘剩余 78.1GB`、`端口 9090/3000 空闲` |
 | 3 | images | 准备镜像 | 逐服务: 已存在跳过; 离线模式用所选包导入(缺包报错, 不 pull); 联网模式预选包兼容导入 / 自动 pull / 失败交互。pull 可见性: 里程碑行进主日志、噪音进度行 5s 节流、静默 5s 心跳提示、行级+静默期取消 | `离线模式: 使用本地镜像包 ...`、`prom/prometheus:latest 不存在,开始 docker pull...`、`docker pull 无新输出 15s (下载较慢或网络不可达), 可点 "取消" 中止 ...`、`上传镜像包 45% (120MB/266MB)` |
 | 4 | config | 生成配置 | 本地暂存: 按目标生成 prometheus.yml、改写 compose(镜像/端口/持久化/自启/指标保留上限)、收集面板(内置+自定义) | `生成 prometheus.yml: 2 个采集目标`、`面板 7 个: 内置 5 + 自定义 2` |
-| 5 | upload | 上传文件 | SFTP 上传暂存目录(逐文件进度) | `上传 docker-compose.yaml 完成`、`上传 dashboards/grafana_vllm.json` |
+| 5 | upload | 上传文件 | 创建并放行数据目录写权限 (chown 给镜像容器内用户, 非 root 登录回退 chmod), SFTP 上传暂存目录(逐文件进度) | `放行数据目录写权限 ...`、`上传 dashboards/grafana_vllm.json` |
 | 6 | start | 启动服务 | `docker compose up -d`(流式输出) | compose 输出逐行入日志 |
 | 7 | health | 健康检查 | compose ps 校验 + Grafana `/api/health` 轮询(最长 90s) | `等待 Grafana 就绪 (3/30)...`、`Grafana 已就绪` |
 | 8 | done | 部署完成 | 汇总: URL、账号、目录 | `Grafana: http://10.0.0.5:3000  账号 admin/admin` |
@@ -244,6 +244,7 @@ class DeployPipeline:
 
 - `prometheus.yml`: 保留 `global`,重建 `scrape_configs`,每个 vLLM 地址一个 job (`vllm`, `vllm-2`, ...);
 - `docker-compose.yaml`: 服务镜像替换为用户填写值,端口映射 `"{host}:{container}"`,追加数据持久化卷 `${PWD}/prom-data:/prometheus`、`${PWD}/grafana-data:/var/lib/grafana` 与 `restart: unless-stopped`(服务器重启后自动恢复,历史数据不丢);prometheus 服务显式设置启动参数并限制指标保留(`--storage.tsdb.retention.time=15d` + `--storage.tsdb.retention.size=10GB`,先到为准),防止监控数据无限增长写满磁盘;
+- 数据目录权限: bind-mount 目录归 SSH 登录用户所有, 而官方镜像容器内用户不同 (`prom/prometheus` -> `nobody:65534`, `grafana/grafana` -> `grafana:472`); upload 步骤对两个数据目录 `chown` 给容器内用户, 非 root 登录无权 chown 时回退 `chmod -R a+rwX`, 两者均失败则上传步骤直接报错 — 否则容器启动后写数据目录 permission denied, 无限崩溃重启;
 - 部署目录由用户配置(`resolve_deploy_dir` 解析 `~`/相对/绝对路径),env 步骤经 `df -Pm` 检查其所在磁盘剩余空间,低于 2GB(MIN_FREE_MB_WARN)时交互确认;
 - `grafana-datasource.yml`、`grafana-dashboard-provider.yml` 原样上传(provider 面板目录 `/var/lib/grafana/dashboards` 会加载目录下全部 JSON,即自动导入通道);
 - 面板: 内置 5 个 + 用户自定义,统一写入 `dashboards/`,重名自动加序号后缀。

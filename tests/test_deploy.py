@@ -295,6 +295,44 @@ def test_pipeline_staged_prometheus_targets_and_compose(tmp_path):
         assert services[svc]["restart"] == "unless-stopped"
 
 
+def test_pipeline_grants_data_dir_write_permissions():
+    """数据目录 bind-mount 需放行给镜像容器内用户, 否则容器 permission denied 重启."""
+    sftp = FakeSFTP()
+    pipeline, _host, client, _ = build_pipeline(handlers=base_handlers(), sftp=sftp)
+    result = pipeline.run()
+    assert result.ok, result.message
+    commands = "\n".join(client.commands)
+    assert "chown -R 65534:65534 /root/ucm-observability/prom-data" in commands
+    assert "chown -R 472:472 /root/ucm-observability/grafana-data" in commands
+
+
+def test_pipeline_chown_denied_falls_back_to_chmod():
+    """非 root 登录 chown 失败时回退 chmod a+rwX, 部署仍应成功."""
+    handlers = base_handlers()
+    handlers["chown"] = FakeExec(code=1, err="Operation not permitted")
+    sftp = FakeSFTP()
+    pipeline, _host, client, _ = build_pipeline(handlers=handlers, sftp=sftp)
+    result = pipeline.run()
+    assert result.ok, result.message
+    commands = "\n".join(client.commands)
+    assert "chmod -R a+rwX /root/ucm-observability/prom-data" in commands
+    assert "chmod -R a+rwX /root/ucm-observability/grafana-data" in commands
+
+
+def test_pipeline_data_dir_permission_failure_fails_upload():
+    """chown/chmod 均失败时上传步骤应失败, 而非等到健康检查才报错."""
+    handlers = base_handlers()
+    handlers["chown"] = FakeExec(code=1, err="Operation not permitted")
+    handlers["chmod"] = FakeExec(code=1, err="Read-only file system")
+    events = EventRecorder()
+    pipeline, _host, _client, _ = build_pipeline(
+        handlers=handlers, sftp=FakeSFTP(), events=events)
+    result = pipeline.run()
+    assert not result.ok
+    assert events.status_of("upload") == "error"
+    assert "无法放行容器写权限" in result.message
+
+
 def test_pipeline_custom_dashboards_uploaded(tmp_path):
     custom = write_custom_dashboard(tmp_path)
     sftp = FakeSFTP()

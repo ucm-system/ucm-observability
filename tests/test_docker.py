@@ -410,6 +410,30 @@ def test_make_dirs_failure_raises():
         docker.make_dirs("/root/no-perm")
 
 
+def test_grant_dir_write_chowns_to_container_user():
+    docker, client = make_docker()
+    docker.grant_dir_write("/root/obs/prom-data", "65534:65534")
+    assert client.commands[0] == "chown -R 65534:65534 /root/obs/prom-data"
+    assert not any(cmd.startswith("chmod") for cmd in client.commands)
+
+
+def test_grant_dir_write_falls_back_to_chmod_when_chown_denied():
+    docker, client = make_docker(
+        execs=[FakeExec(code=1, err="Operation not permitted")])
+    docker.grant_dir_write("/root/obs/grafana-data", "472:472")
+    assert client.commands[0] == "chown -R 472:472 /root/obs/grafana-data"
+    assert client.commands[1] == "chmod -R a+rwX /root/obs/grafana-data"
+
+
+def test_grant_dir_write_failure_raises():
+    docker, _ = make_docker(execs=[
+        FakeExec(code=1, err="Operation not permitted"),  # chown
+        FakeExec(code=1, err="Read-only file system"),     # chmod
+    ])
+    with pytest.raises(DockerError, match="无法放行容器写权限"):
+        docker.grant_dir_write("/root/obs/prom-data", "65534:65534")
+
+
 def test_remove_dir():
     docker, client = make_docker(handlers={"rm -rf": FakeExec(code=0)})
     docker.remove_dir("/srv/ucm")

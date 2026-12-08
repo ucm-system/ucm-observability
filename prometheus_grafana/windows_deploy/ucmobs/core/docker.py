@@ -349,6 +349,26 @@ class DockerOps:
                     "创建远端目录失败: %s (%s)" % (directory, excerpt(result.combined))
                 )
 
+    def grant_dir_write(self, directory: str, owner: str):
+        """确保 bind-mount 数据目录可被容器内用户写入 (chown, 失败回退 chmod).
+
+        官方镜像的容器内用户与 SSH 登录用户不同 (prom/prometheus -> nobody:65534,
+        grafana/grafana -> grafana:472); mkdir 出来的目录归登录用户所有,
+        不放行写权限时容器写入数据目录会 permission denied 反复崩溃重启.
+        非 root 登录无法 chown, 此时退回 chmod 放开目录写权限.
+        """
+        result = self.host.run("chown -R %s %s" % (owner, shlex.quote(directory)))
+        if result.code == 0:
+            return
+        self.log("chown %s -> %s 失败 (%s), 改用 chmod 放开写权限 ..."
+                 % (directory, owner, excerpt(result.combined)), "warn")
+        result = self.host.run("chmod -R a+rwX %s" % shlex.quote(directory))
+        if result.code != 0:
+            raise DockerError(
+                "数据目录 %s 无法放行容器写权限 (chown/chmod 均失败): %s"
+                % (directory, excerpt(result.combined))
+            )
+
     def remove_dir(self, remote_dir: str):
         result = self.host.run("rm -rf -- %s" % shlex.quote(remote_dir))
         if result.code != 0:

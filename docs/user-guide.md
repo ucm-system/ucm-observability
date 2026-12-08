@@ -155,6 +155,19 @@ pythonw deploy_client.pyw     # 或双击 deploy_client.pyw
 **Q: 健康检查超时 (Grafana 未就绪)?**
 查看日志里的 `docker compose logs` 输出。常见原因: 镜像架构不匹配 (x86 机器导入了 arm64 包), 或端口映射冲突。
 
+**Q: 容器反复重启, 日志里有 permission denied?**
+数据目录 `prom-data`/`grafana-data` 是 bind mount, 必须允许**容器内用户**写入: Prometheus 官方镜像内是 `nobody` (uid 65534), Grafana 官方镜像内是 `grafana` (uid 472), 与 SSH 登录用户 (通常 root) 不同。部署工具已在上传步骤自动 `chown` 放行; 若是手工部署或旧版本部署的残留, 在执行机上执行:
+
+```bash
+cd <部署目录>            # 例 ~/ucm-observability
+docker compose down
+chown -R 65534:65534 prom-data     # Prometheus 容器内用户 nobody
+chown -R 472:472 grafana-data      # Grafana 容器内用户 grafana
+docker compose up -d
+```
+
+无 root 权限时可改用 `chmod -R a+rwX prom-data grafana-data`。
+
 **Q: 部署目录默认在 ~ 下, 会不会把磁盘写满?**
 默认目录是主目录下的**单一子目录** `~/ucm-observability`, 所有文件都在这个子目录里, 不会向主目录散落文件。会增长的是监控数据, 工具已做封顶: Prometheus 指标保留 **15 天或 10GB (先到为准)**, Grafana 数据通常不足 100MB, 离线镜像包导入后立即删除; 连接与部署前都会检查磁盘剩余空间, 不足 2GB 时弹窗提示确认。若主目录所在分区空间紧张, 建议把部署目录改到数据盘 (如 `/data/ucm-observability`)。参见 §10。
 
