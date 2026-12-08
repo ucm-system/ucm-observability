@@ -10,12 +10,8 @@ from ucmobs.core.remote import RemoteHost
 from fakes import FakeExec, FakeSSHClient, FakeSFTP
 
 
-def make_docker(execs=None, sftp=None, handlers=None, log=None, cancelled=None,
-                sha256_out=None):
-    """sha256_out: 覆盖 load_tar 完整性校验的 sha256sum 应答 (默认空=跳过校验)."""
-    merged = {"sha256sum": FakeExec(out=sha256_out or "")}
-    merged.update(handlers or {})
-    client = FakeSSHClient(execs=execs, sftp=sftp, handlers=merged)
+def make_docker(execs=None, sftp=None, handlers=None, log=None, cancelled=None):
+    client = FakeSSHClient(execs=execs, sftp=sftp, handlers=handlers)
     host = RemoteHost(client_factory=lambda *args: client)
     host.connect("fake-host", 22, "root", "pw")
     docker = DockerOps(host, log=log, cancelled=cancelled)
@@ -200,9 +196,10 @@ def test_load_tar_success(tmp_path):
                                 "/home/root/ucm-observability/images")
     assert effective == "prom/prometheus:latest"
     assert sftp.puts[0][1] == "/home/root/ucm-observability/images/pkg.tar"
-    assert "sha256sum" in client.commands[1]   # 上传后完整性校验
-    assert "docker load -i" in client.commands[2]
-    assert "rm -f" in client.commands[3]
+    assert "docker load -i" in client.commands[1]
+    assert "rm -f" in client.commands[2]
+    # 不再做 sha256 一致性校验 (镜像包可能更新, 无需与历史哈希一致)
+    assert not any("sha256sum" in cmd for cmd in client.commands)
 
 
 def test_load_tar_local_missing(tmp_path):
@@ -245,7 +242,7 @@ def test_load_tar_image_id_only_gets_tagged(tmp_path):
     ])
     effective = docker.load_tar("grafana", tar, "grafana/grafana:latest", "/remote/images")
     assert effective == "grafana/grafana:latest"
-    assert "docker tag sha256:deadbeef" in client.commands[5]
+    assert "docker tag sha256:deadbeef" in client.commands[4]
 
 
 def test_load_tar_progress_callback_forwarded(tmp_path):
@@ -262,7 +259,7 @@ def test_load_tar_progress_callback_forwarded(tmp_path):
     assert seen == [(2048, 2048)]
 
 
-# ------------------------------------------------------------ 镜像包元信息与完整性
+# ------------------------------------------------------------ 镜像包元信息与架构
 
 
 def _docker_save_tar(tmp_path, name="img.tar", tag="prom/prometheus:latest",
@@ -318,25 +315,6 @@ def test_peek_tar_tolerates_tar_without_manifest(tmp_path):
     assert peek_tar(str(path)) == (None, None)
 
 
-def test_sha256_file_matches_hashlib(tmp_path):
-    import hashlib
-    from ucmobs.core.docker import sha256_file
-    path = tmp_path / "blob.bin"
-    payload = bytes(range(256)) * 4096  # 1MB, 跨多个分块
-    path.write_bytes(payload)
-    assert sha256_file(str(path)) == hashlib.sha256(payload).hexdigest()
-
-
-def test_parse_sha256_text_variants():
-    from ucmobs.core.docker import parse_sha256_text
-    good = "a" * 64
-    assert parse_sha256_text("%s  pkg.tar\n" % good) == good
-    assert parse_sha256_text(good) == good
-    assert parse_sha256_text("pkg.tar") is None
-    assert parse_sha256_text("") is None
-    assert parse_sha256_text("z" * 64) is None  # 非十六进制
-
-
 def test_normalize_arch_variants():
     from ucmobs.core.docker import normalize_arch
     assert normalize_arch("x86_64") == "amd64"
@@ -357,55 +335,8 @@ def test_remote_arch_unavailable_returns_none():
     assert docker.remote_arch() is None
 
 
-def test_load_tar_sha256_match_passes(tmp_path):
-    from ucmobs.core.docker import sha256_file
-    tar = _write_tar(tmp_path)
-    digest = sha256_file(tar)
-    logs = []
-    docker, _ = make_docker(execs=[
-        FakeExec(code=0),                                        # mkdir
-        FakeExec(out="Loaded image: prom/prometheus:latest\n"),   # load
-        FakeExec(code=0),                                        # rm
-    ], sha256_out="%s  pkg.tar\n" % digest, log=lambda m, l="info": logs.append(m))
-    effective = docker.load_tar("prom", tar, "prom/prometheus", "/remote/images")
-    assert effective == "prom/prometheus:latest"
-    assert any("完整性校验通过" in m for m in logs)
-
-
-def test_load_tar_sha256_mismatch_fails_and_cleans_remote(tmp_path):
-    from ucmobs.core.docker import sha256_file
-    tar = _write_tar(tmp_path)
-    wrong = ("0" if sha256_file(tar)[0] != "0" else "1") * 64
-    sftp = FakeSFTP()
-    logs = []
-    docker, client = make_docker(execs=[
-        FakeExec(code=0),   # mkdir
-        FakeExec(code=0),   # rm -f (清理远端坏包)
-    ], sftp=sftp, sha256_out="%s  pkg.tar\n" % wrong,
-        log=lambda m, l="info": logs.append(m))
-    with pytest.raises(DockerError, match="完整性校验失败"):
-        docker.load_tar("prom", tar, "prom/prometheus", "/remote/images")
-    # 坏包已从执行机删除, 且没有执行 docker load
-    assert any("rm -f" in cmd for cmd in client.commands)
-    assert not any("docker load" in cmd for cmd in client.commands)
-
-
-def test_load_tar_skips_verify_when_remote_has_no_sha256sum(tmp_path):
-    """老系统无 sha256sum/空输出: 告警跳过, 不阻断导入."""
-    tar = _write_tar(tmp_path)
-    logs = []
-    docker, _ = make_docker(execs=[
-        FakeExec(code=0),
-        FakeExec(out="Loaded image: prom/prometheus:latest\n"),
-        FakeExec(code=0),
-    ], sha256_out="", log=lambda m, l="info": logs.append(m))
-    effective = docker.load_tar("prom", tar, "prom/prometheus", "/remote/images")
-    assert effective == "prom/prometheus:latest"
-    assert any("跳过完整性校验" in m for m in logs)
-
-
-def test_load_tar_diffid_error_translated(tmp_path):
-    """真实案例: invalid diffID for layer ... -> 提示重新下载."""
+def test_load_tar_diffid_error_passed_through(tmp_path):
+    """真实案例: invalid diffID for layer ... — docker 原始报错直接透传 (不翻译)."""
     tar = _write_tar(tmp_path)
     docker, _ = make_docker(execs=[
         FakeExec(code=0),
@@ -413,19 +344,9 @@ def test_load_tar_diffid_error_translated(tmp_path):
                      'expected "sha256:aaa", got "sha256:bbb"', code=1),
         FakeExec(code=0),
     ])
-    with pytest.raises(DockerError, match="重新下载"):
+    with pytest.raises(DockerError, match="invalid diffID for layer 0") as excinfo:
         docker.load_tar("grafana", tar, "grafana/grafana", "/remote/images")
-
-
-def test_load_tar_unexpected_eof_translated(tmp_path):
-    tar = _write_tar(tmp_path)
-    docker, _ = make_docker(execs=[
-        FakeExec(code=0),
-        FakeExec(err="tar: unexpected EOF in archive", code=1),
-        FakeExec(code=0),
-    ])
-    with pytest.raises(DockerError, match="损坏"):
-        docker.load_tar("grafana", tar, "grafana/grafana", "/remote/images")
+    assert "docker load 失败" in str(excinfo.value)
 
 
 # ------------------------------------------------------------ compose

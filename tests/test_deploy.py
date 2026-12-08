@@ -88,7 +88,6 @@ def base_handlers(images_output="prom/prometheus:latest\n"):
         "docker compose version": FakeExec(out="Docker Compose version v2.29\n"),
         "echo $HOME": FakeExec(out="/root\n"),
         "uname": FakeExec(out="x86_64\n"),      # 执行机架构
-        "sha256sum": FakeExec(out=""),           # 镜像包校验: 空输出 -> 跳过对比
         "ss -ltn": FakeExec(out=""),
         "docker images": FakeExec(out=images_output),
         "up -d": FakeExec(out="[+] Running 3/3\n", code=0),
@@ -545,7 +544,7 @@ def test_pipeline_offline_mode_without_tar_fails_cleanly(tmp_path):
 
 
 def test_pipeline_corrupt_tar_fails_before_upload(tmp_path):
-    """镜像包不是有效 tar: 上传前即失败, 不白传大文件 (sha/diffID 问题前置拦截)."""
+    """镜像包不是有效 tar: 上传前即失败, 不白传大文件 (无效包前置拦截)."""
     handlers = base_handlers(images_output="")  # 镜像不存在 -> 走离线包
     handlers.pop("docker pull", None)
     handlers["docker images"] = FakeExec(out="")
