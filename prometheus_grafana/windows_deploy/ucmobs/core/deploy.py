@@ -39,6 +39,10 @@ MIN_FREE_MB_WARN = 2048
 PROMETHEUS_RETENTION_TIME = "15d"
 PROMETHEUS_RETENTION_SIZE = "10GB"
 
+# 数据目录 bind-mount 后归镜像容器内用户写入 (chown 属主, 非 root 登录回退 chmod)
+PROMETHEUS_DATA_OWNER = "65534:65534"   # prom/prometheus 镜像内为 nobody
+GRAFANA_DATA_OWNER = "472:472"          # grafana/grafana 镜像内为 grafana
+
 
 class DeployFailed(RuntimeError):
     """部署失败 (业务错误, 消息面向用户)."""
@@ -594,6 +598,13 @@ class DeployPipeline:
                      self._remote_dir + "/prom-data",
                      self._remote_dir + "/grafana-data"]
         self.docker.make_dirs(*data_dirs)
+        # 数据目录是 bind mount, 需放行给镜像容器内用户 (nobody/grafana) 写入,
+        # 否则容器启动后写入数据目录 permission denied 会反复重启
+        self._progress(step, "放行数据目录写权限 (prometheus=nobody, grafana=grafana) ...")
+        self.docker.grant_dir_write(self._remote_dir + "/prom-data",
+                                    PROMETHEUS_DATA_OWNER)
+        self.docker.grant_dir_write(self._remote_dir + "/grafana-data",
+                                    GRAFANA_DATA_OWNER)
         self._progress(step, "上传部署文件到 %s ..." % self._remote_dir)
 
         def _on_file(rel: str, index: int, count: int):
