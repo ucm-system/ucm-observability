@@ -279,54 +279,54 @@ class DeployApp(tk.Tk):
         self.var_port_prom = tk.StringVar()
         self.var_port_graf = tk.StringVar()
         self.var_deploy_dir = tk.StringVar(value="~/ucm-observability")
+        self.var_offline = tk.BooleanVar(value=False)
+        self.offline_tars = {}
 
-        ttk.Label(cfg, text="Prometheus 镜像:").grid(row=0, column=0, sticky="w")
-        ttk.Entry(cfg, textvariable=self.var_img_prom).grid(
-            row=0, column=1, sticky="ew", padx=6, pady=3)
-        ttk.Label(cfg, text="端口:").grid(row=0, column=2, sticky="e")
-        ttk.Entry(cfg, textvariable=self.var_port_prom, width=7).grid(
-            row=0, column=3, sticky="w", padx=6, pady=3)
-        ttk.Label(cfg, text="Grafana 镜像:").grid(row=1, column=0, sticky="w")
-        ttk.Entry(cfg, textvariable=self.var_img_graf).grid(
-            row=1, column=1, sticky="ew", padx=6, pady=3)
-        ttk.Label(cfg, text="端口:").grid(row=1, column=2, sticky="e")
-        ttk.Entry(cfg, textvariable=self.var_port_graf, width=7).grid(
-            row=1, column=3, sticky="w", padx=6, pady=3)
-        ttk.Label(cfg, text="部署目录:").grid(row=2, column=0, sticky="w")
-        self.ent_deploy_dir = ttk.Entry(cfg, textvariable=self.var_deploy_dir)
-        self.ent_deploy_dir.grid(row=2, column=1, sticky="ew", padx=6, pady=3)
-        self.ent_deploy_dir.bind("<FocusOut>",
-                                 lambda _e: self._refresh_dir_info_async())
-        self.lbl_dir_hint = ttk.Label(
-            cfg,
-            text="用途: 存放 docker-compose.yaml / prometheus.yml / 面板 JSON 与监控数据 "
-                 "(prom-data, grafana-data); 离线镜像包导入后自动删除. "
-                 "支持 ~ 与绝对路径, 建议放数据盘并预留 2GB 以上 (如 /data/ucm-observability)",
-            foreground="#666666", wraplength=680, justify="left")
-        self.lbl_dir_hint.grid(row=3, column=0, columnspan=4, sticky="w", padx=6)
-        self.var_dir_info = tk.StringVar(
-            value="连接执行机后将显示实际部署路径与磁盘剩余空间")
-        ttk.Label(cfg, textvariable=self.var_dir_info,
-                  foreground="#0a6cc9").grid(
-            row=4, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
+        # 镜像获取方式: 联网 pull / 离线导入 (显式二选一, 避免混填镜像名与镜像包)
+        mode_frame = ttk.Frame(cfg)
+        mode_frame.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 2))
+        ttk.Label(mode_frame, text="镜像获取方式:").pack(side="left")
+        ttk.Radiobutton(mode_frame, text="联网: 自动 docker pull",
+                        value=False, variable=self.var_offline,
+                        command=self._apply_image_mode).pack(side="left", padx=(6, 0))
+        ttk.Radiobutton(mode_frame, text="离线: 导入本地镜像包",
+                        value=True, variable=self.var_offline,
+                        command=self._apply_image_mode).pack(side="left", padx=(6, 0))
 
-        # 离线镜像包
-        tar_frame = ttk.Frame(cfg)
-        tar_frame.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+        # 镜像名 (联网) 与 离线包选择 (离线) 占同一网格位, 按模式互斥切换; 端口常显
         self.var_tar_prom = tk.StringVar(value="")
         self.var_tar_graf = tk.StringVar(value="")
-        ttk.Label(tar_frame, text="离线镜像包(可选):").pack(side="left")
-        ttk.Button(tar_frame, text="Prometheus 包…",
-                   command=lambda: self._on_pick_tar("prometheus")).pack(side="left", padx=(6, 0))
-        ttk.Label(tar_frame, textvariable=self.var_tar_prom, foreground="#666666").pack(
-            side="left", padx=(4, 0))
-        ttk.Button(tar_frame, text="Grafana 包…",
-                   command=lambda: self._on_pick_tar("grafana")).pack(side="left", padx=(16, 0))
-        ttk.Label(tar_frame, textvariable=self.var_tar_graf, foreground="#666666").pack(
-            side="left", padx=(4, 0))
-        # 离线镜像包下载链接 (可直接点击打开)
+        self.frm_img_online = {}
+        self.frm_img_offline = {}
+        image_rows = [
+            (1, "prometheus", "Prometheus 镜像:", self.var_img_prom,
+             self.var_tar_prom, self.var_port_prom),
+            (2, "grafana", "Grafana 镜像:", self.var_img_graf,
+             self.var_tar_graf, self.var_port_graf),
+        ]
+        for row, svc, label_text, img_var, tar_var, port_var in image_rows:
+            online = ttk.Frame(cfg)
+            online.grid(row=row, column=0, columnspan=2, sticky="ew")
+            ttk.Label(online, text=label_text).pack(side="left")
+            ttk.Entry(online, textvariable=img_var).pack(
+                side="left", fill="x", expand=True, padx=(6, 0))
+            self.frm_img_online[svc] = online
+
+            offline = ttk.Frame(cfg)
+            offline.grid(row=row, column=0, columnspan=2, sticky="ew")
+            ttk.Button(offline, text="选择 %s 镜像包…" % svc.capitalize(),
+                       command=lambda s=svc: self._on_pick_tar(s)).pack(side="left")
+            ttk.Label(offline, textvariable=tar_var,
+                      foreground="#666666").pack(side="left", padx=(4, 0))
+            self.frm_img_offline[svc] = offline
+
+            ttk.Label(cfg, text="端口:").grid(row=row, column=2, sticky="e")
+            ttk.Entry(cfg, textvariable=port_var, width=7).grid(
+                row=row, column=3, sticky="w", padx=6, pady=3)
+
+        # 离线镜像包下载链接 (可直接点击打开; 仅离线模式显示)
         tar_hint = ttk.Frame(cfg)
-        tar_hint.grid(row=6, column=0, columnspan=4, sticky="w", padx=6)
+        tar_hint.grid(row=3, column=0, columnspan=4, sticky="w", padx=6)
         ttk.Label(tar_hint, text="离线镜像包下载地址:", foreground="#666666").pack(
             side="left")
         self.tar_hint_links = []
@@ -340,6 +340,28 @@ class DeployApp(tk.Tk):
             self.tar_hint_links.append(link)
             ttk.Label(tar_hint, text="(%s)" % name, foreground="#666666").pack(
                 side="left", padx=(2, 0))
+        self.tar_hint_frame = tar_hint
+        # 默认联网模式: 收起离线区
+        self._apply_image_mode()
+
+        # 部署目录
+        ttk.Label(cfg, text="部署目录:").grid(row=4, column=0, sticky="w")
+        self.ent_deploy_dir = ttk.Entry(cfg, textvariable=self.var_deploy_dir)
+        self.ent_deploy_dir.grid(row=4, column=1, sticky="ew", padx=6, pady=3)
+        self.ent_deploy_dir.bind("<FocusOut>",
+                                 lambda _e: self._refresh_dir_info_async())
+        self.lbl_dir_hint = ttk.Label(
+            cfg,
+            text="用途: 存放 docker-compose.yaml / prometheus.yml / 面板 JSON 与监控数据 "
+                 "(prom-data, grafana-data); 离线镜像包导入后自动删除. "
+                 "支持 ~ 与绝对路径, 建议放数据盘并预留 2GB 以上 (如 /data/ucm-observability)",
+            foreground="#666666", wraplength=680, justify="left")
+        self.lbl_dir_hint.grid(row=5, column=0, columnspan=4, sticky="w", padx=6)
+        self.var_dir_info = tk.StringVar(
+            value="连接执行机后将显示实际部署路径与磁盘剩余空间")
+        ttk.Label(cfg, textvariable=self.var_dir_info,
+                  foreground="#0a6cc9").grid(
+            row=6, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
 
         # vLLM 目标 (一个服务一个输入框, 避免用户手动换行)
         ttk.Label(cfg, text="vLLM 服务地址 (一个服务一个输入框):").grid(
@@ -520,6 +542,13 @@ class DeployApp(tk.Tk):
             self._set_targets(data["targets"])
         if data.get("deploy_dir"):
             self.var_deploy_dir.set(data["deploy_dir"])
+        if "offline_mode" in data:
+            self.var_offline.set(bool(data["offline_mode"]))
+        for svc, path in (data.get("offline_tars") or {}).items():
+            if svc not in ("prometheus", "grafana"):
+                continue
+            if path and os.path.isfile(path):
+                self._set_tar_path(svc, path)
         for name, var in (("prometheus_image", self.var_img_prom),
                           ("grafana_image", self.var_img_graf),
                           ("prometheus_port", self.var_port_prom),
@@ -528,6 +557,14 @@ class DeployApp(tk.Tk):
                 var.set(str(data[name]))
         for path in data.get("custom_dashboards") or []:
             self._add_dashboard(path, quiet=True)
+        self._apply_image_mode()
+
+    def _set_tar_path(self, svc, path):
+        """记录镜像包路径并更新展示文本 (选包与配置回填共用)."""
+        size_mb = os.path.getsize(path) / (1024.0 * 1024.0)
+        var = self.var_tar_prom if svc == "prometheus" else self.var_tar_graf
+        var.set("%s (%.1f MB)" % (os.path.basename(path), size_mb))
+        self.offline_tars[svc] = path
 
     def _save_config(self):
         data = {
@@ -540,6 +577,8 @@ class DeployApp(tk.Tk):
             "grafana_image": self.var_img_graf.get().strip(),
             "prometheus_port": self.var_port_prom.get().strip(),
             "grafana_port": self.var_port_graf.get().strip(),
+            "offline_mode": self.var_offline.get(),
+            "offline_tars": dict(self.offline_tars),
             "custom_dashboards": list(self._custom_dashboard_paths()),
         }
         try:
@@ -726,6 +765,18 @@ class DeployApp(tk.Tk):
 
     # ------------------------------------------------------------ 离线镜像包
 
+    def _apply_image_mode(self):
+        """按联网/离线模式切换镜像名输入与镜像包选择区 (互斥, 端口常显)."""
+        offline = self.var_offline.get()
+        for frame in self.frm_img_online.values():
+            frame.grid_remove() if offline else frame.grid()
+        for frame in self.frm_img_offline.values():
+            frame.grid() if offline else frame.grid_remove()
+        if offline:
+            self.tar_hint_frame.grid()
+        else:
+            self.tar_hint_frame.grid_remove()
+
     def _on_pick_tar(self, svc):
         if self.busy:
             return
@@ -735,10 +786,13 @@ class DeployApp(tk.Tk):
         )
         if not path:
             return
-        size_mb = os.path.getsize(path) / (1024.0 * 1024.0)
-        var = self.var_tar_prom if svc == "prometheus" else self.var_tar_graf
-        var.set("%s (%.1f MB)" % (os.path.basename(path), size_mb))
-        self.log("已预选 %s 离线镜像包: %s (%.1f MB)" % (svc, path, size_mb))
+        path = os.path.normpath(path)
+        if not os.path.isfile(path):
+            messagebox.showerror("文件不存在", "所选镜像包不存在: %s" % path)
+            return
+        # 真正保存路径, 部署时直接使用 (不再仅作展示)
+        self._set_tar_path(svc, path)
+        self.log("已选择 %s 离线镜像包: %s" % (svc, path))
 
     # ------------------------------------------------------------ 自定义面板
 
@@ -797,12 +851,18 @@ class DeployApp(tk.Tk):
             vllm_targets=targets,
             deploy_dir=self.var_deploy_dir.get().strip() or "~/ucm-observability",
             custom_dashboards=list(self._custom_dashboard_paths()),
+            offline_mode=self.var_offline.get(),
             offline_tars=self._collect_offline_tars(),
         )
 
     def _collect_offline_tars(self):
+        """离线模式下返回已选且存在的镜像包路径 (联网模式忽略镜像包)."""
+        if not self.var_offline.get():
+            return {}
         tars = {}
-        # 界面仅保存展示文本, 实际路径在部署时重新选择 (交互钩子兜底)
+        for svc, path in self.offline_tars.items():
+            if path and os.path.isfile(path):
+                tars[svc] = path
         return tars
 
     def _on_deploy(self):
@@ -819,11 +879,31 @@ class DeployApp(tk.Tk):
         if not config.vllm_targets:
             messagebox.showerror("缺少 vLLM 地址", "请至少填写一个 vLLM 服务地址 (ip:port)")
             return
+        if config.offline_mode:
+            missing = [svc for svc in ("prometheus", "grafana")
+                       if not config.offline_tars.get(svc)]
+            if missing:
+                messagebox.showerror(
+                    "缺少离线镜像包",
+                    "离线模式下需要先选择: %s 的本地镜像包\n"
+                    "(镜像不在执行机上时无法部署, 可点击界面中的下载地址获取)"
+                    % "、".join(missing))
+                return
+        else:
+            empty = [name for name, value in
+                     (("Prometheus", config.prometheus_image),
+                      ("Grafana", config.grafana_image)) if not value]
+            if empty:
+                messagebox.showerror(
+                    "缺少镜像名", "联网模式下需要填写: %s 的镜像名" % "、".join(empty))
+                return
         self._save_config()
         self.cancel_event.clear()
         self._set_busy(True)
         self.step_panel.set_steps(DeployPipeline.STEPS)
         self.log("==== 开始部署 ====")
+        self.log("镜像获取方式: %s" % ("离线导入本地镜像包" if config.offline_mode
+                                      else "联网自动 docker pull"))
         self.log("执行机: %s@%s:%s  目标: %s"
                  % (config.username, config.host, config.port,
                     ", ".join(config.vllm_targets)))

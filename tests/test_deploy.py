@@ -475,10 +475,57 @@ def test_pipeline_pull_fails_user_aborts(tmp_path):
 
 
 def test_pipeline_preselected_offline_tar_used_without_pull(tmp_path):
+    """离线模式 + 预选镜像包: 不 pull, 直接上传导入, 全程无交互."""
     handlers = base_handlers(images_output="")  # 镜像不存在
     handlers.pop("docker pull", None)
     handlers.pop("docker images", None)
-    handlers.update(_df_handlers(80000))  # 磁盘检查走 handler, 不消耗 FIFO 队列
+    handlers.update(_df_handlers(80000))
+    handlers["images/grafana.tar"] = FakeExec(out="Loaded image: grafana/grafana:latest\n")
+    handlers["images/prom.tar"] = FakeExec(out="Loaded image: prom/prometheus:latest\n")
+    prom_tar = write_image_tar(tmp_path, "prom.tar")
+    graf_tar = write_image_tar(tmp_path, "grafana.tar")
+    execs = [
+        FakeExec(out=""),  # prometheus exists check -> missing
+        FakeExec(out=""),  # grafana exists check -> missing
+    ]
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       offline_mode=True,
+                       offline_tars={"prometheus": prom_tar,
+                                     "grafana": graf_tar})
+    interaction = ScriptedInteraction()
+    pipeline, _, client, _ = build_pipeline(handlers=handlers, execs=execs,
+                                            config=cfg, interaction=interaction)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert interaction.asked_choices == []  # 无交互, 全自动
+    assert not any("docker pull" in cmd for cmd in client.commands)  # 离线绝不 pull
+    assert sum(1 for cmd in client.commands if "docker load" in cmd) == 2
+
+
+def test_pipeline_offline_mode_without_tar_fails_cleanly(tmp_path):
+    """离线模式但未选镜像包且执行机无镜像: 明确报错, 不去 pull."""
+    handlers = base_handlers(images_output="")  # 镜像不存在
+    handlers.pop("docker pull", None)
+    handlers["docker images"] = FakeExec(out="")
+    handlers.update(_df_handlers(80000))
+    events = EventRecorder()
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       offline_mode=True, offline_tars={})
+    pipeline, _, client, _ = build_pipeline(handlers=handlers, events=events,
+                                            config=cfg)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "离线模式" in result.message
+    assert not any("docker pull" in cmd for cmd in client.commands)
+    assert events.status_of("images") == "error"
+
+
+def test_pipeline_online_mode_ignores_stale_preselection(tmp_path):
+    """联网模式下配置里残留的镜像包路径仍生效 (兼容旧配置/失败弹窗路径)."""
+    handlers = base_handlers(images_output="")
+    handlers.pop("docker pull", None)
+    handlers.pop("docker images", None)
+    handlers.update(_df_handlers(80000))
     handlers["images/grafana.tar"] = FakeExec(out="Loaded image: grafana/grafana:latest\n")
     graf_tar = write_image_tar(tmp_path, "grafana.tar")
     execs = [
@@ -488,15 +535,15 @@ def test_pipeline_preselected_offline_tar_used_without_pull(tmp_path):
         FakeExec(out=""),                            # grafana exists check -> missing
     ]
     cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
-                       offline_tars={"grafana": graf_tar})
+                       offline_tars={"grafana": graf_tar})  # 未设 offline_mode
     interaction = ScriptedInteraction()
     pipeline, _, client, _ = build_pipeline(handlers=handlers, execs=execs,
                                             config=cfg, interaction=interaction)
     result = pipeline.run()
     assert result.ok, result.message
-    assert interaction.asked_choices == []  # 无交互, 全自动
-    assert any("docker pull" in cmd for cmd in client.commands)
-    assert any("docker load" in cmd for cmd in client.commands)
+    assert interaction.asked_choices == []
+    assert any("docker pull" in cmd for cmd in client.commands)  # prometheus 走 pull
+    assert any("docker load" in cmd for cmd in client.commands)  # grafana 走预选包
 
 
 def test_pipeline_pull_success_when_missing(tmp_path):

@@ -435,6 +435,111 @@ def test_busy_state_toggles_buttons(app):
     assert str(app.btn_cancel["state"]) == "disabled"
 
 
+# ------------------------------------------------------------ 镜像获取模式
+
+
+def _tar_file(tmp_path, name, size_kb=64):
+    path = tmp_path / name
+    path.write_bytes(b"tarball" * (size_kb * 1024 // 7))
+    return str(path)
+
+
+def test_image_mode_default_online(app):
+    assert app.var_offline.get() is False
+    _flush(app)
+    # 联网模式: 镜像名输入可见, 离线包选择区/下载链接收起
+    assert app.frm_img_online["prometheus"].winfo_ismapped()
+    assert app.frm_img_online["grafana"].winfo_ismapped()
+    assert not app.frm_img_offline["prometheus"].winfo_ismapped()
+    assert not app.frm_img_offline["grafana"].winfo_ismapped()
+    assert not app.tar_hint_frame.winfo_ismapped()
+
+
+def test_image_mode_switch_toggles_frames(app):
+    app.var_offline.set(True)
+    app._apply_image_mode()
+    _flush(app)
+    assert not app.frm_img_online["prometheus"].winfo_ismapped()
+    assert app.frm_img_offline["prometheus"].winfo_ismapped()
+    assert app.frm_img_offline["grafana"].winfo_ismapped()
+    assert app.tar_hint_frame.winfo_ismapped()
+
+    app.var_offline.set(False)
+    app._apply_image_mode()
+    _flush(app)
+    assert app.frm_img_online["grafana"].winfo_ismapped()
+    assert not app.frm_img_offline["grafana"].winfo_ismapped()
+    assert not app.tar_hint_frame.winfo_ismapped()
+
+
+def test_pick_tar_stores_path_and_collect_uses_it(app, monkeypatch, tmp_path):
+    tar = _tar_file(tmp_path, "grafana_grafana_latest.tar")
+    monkeypatch.setattr(app_mod.filedialog, "askopenfilename", lambda **_kw: tar)
+    app.var_offline.set(True)
+    app._apply_image_mode()
+
+    app._on_pick_tar("grafana")
+    assert app.offline_tars["grafana"] == tar
+    assert "grafana_grafana_latest.tar" in app.var_tar_graf.get()
+
+    config = app._collect_config()
+    assert config.offline_mode is True
+    assert config.offline_tars["grafana"] == tar
+
+    # 切回联网模式后镜像包被忽略
+    app.var_offline.set(False)
+    app._apply_image_mode()
+    config = app._collect_config()
+    assert config.offline_mode is False
+    assert config.offline_tars == {}
+
+
+def test_offline_deploy_requires_tars(app, monkeypatch, tmp_path, no_dialogs):
+    errors = []
+    monkeypatch.setattr(app_mod.messagebox, "showerror",
+                        lambda title, msg: errors.append((title, msg)))
+    tar = _tar_file(tmp_path, "prom.tar")
+    monkeypatch.setattr(app_mod.filedialog, "askopenfilename", lambda **_kw: tar)
+
+    app.var_offline.set(True)
+    app._apply_image_mode()
+    app.var_host.set("10.0.0.5")
+    app.var_user.set("root")
+    app._on_pick_tar("prometheus")  # 只选了 Prometheus 包
+
+    app._on_deploy()
+    _flush(app)
+    # Grafana 包缺失: 报错且不启动部署
+    assert errors and errors[0][0] == "缺少离线镜像包"
+    assert "grafana" in errors[0][1].lower()
+    assert app.busy is False
+
+
+def test_image_mode_and_tars_roundtrip_config(app, tmp_path, monkeypatch, no_dialogs):
+    monkeypatch.setattr(app_mod.filedialog, "askopenfilename",
+                        lambda **_kw: str(tmp_path / "prom.tar"))
+    (tmp_path / "prom.tar").write_bytes(b"x" * 1024)
+    app.var_offline.set(True)
+    app._apply_image_mode()
+    app._on_pick_tar("prometheus")
+
+    app._save_config()
+    with open(app_mod.CONFIG_FILE, encoding="utf-8") as fh:
+        saved = json.load(fh)
+    assert saved["offline_mode"] is True
+    assert saved["offline_tars"]["prometheus"].endswith("prom.tar")
+
+    # 重载后恢复模式与包路径
+    app.var_offline.set(False)
+    app.offline_tars = {}
+    app.var_tar_prom.set("")
+    app._load_saved_config()
+    _flush(app)
+    assert app.var_offline.get() is True
+    assert app.offline_tars["prometheus"].endswith("prom.tar")
+    assert app.frm_img_offline["prometheus"].winfo_ismapped()
+
+
 # ------------------------------------------------------------ 离线镜像包下载链接
 
 
@@ -444,6 +549,9 @@ def test_tar_download_links_visible_and_clickable(monkeypatch, app):
     assert all(text.startswith("https://") for text in texts)
     assert any("Prometheus" not in text for text in texts)  # 链接文本本身不含服务名
 
+    app.var_offline.set(True)
+    app._apply_image_mode()
+    _flush(app)
     opened = []
     monkeypatch.setattr(app_mod.webbrowser, "open",
                         lambda url: opened.append(url) or True)

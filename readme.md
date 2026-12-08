@@ -26,6 +26,7 @@
 在 windows pc 上打开 `dist/UCMObsDeploy.exe`，连接到远程服务器，并填写关键信息，一键部署
 - 填写远程服务器 SSH 连接信息 (主机、端口、用户名、密码)
 - 点击 "连接测试" 确认连接正常 (连接后显示部署目录实际路径与磁盘剩余空间)
+- 选择镜像获取方式: **联网** (自动 docker pull) 或 **离线** (选择本地镜像包导入, 附可点击下载地址)
 - 确认容器镜像名称与端口是否正确 (自动从 `docker-compose.yaml` 读取)
 - 选择部署目录 (自配置, 默认 `~/ucm-observability`; 存放配置/面板与监控数据, 建议放数据盘预留 2GB+)
 - 填写 vLLM 服务地址 (一个服务一个输入框, "+ 添加服务" 增加框; 推荐 `ip:port` 格式, 兼容 `http://ip:port` / `http://ip:port/v1` 自动归一化)
@@ -34,7 +35,7 @@
 - 界面逐步显示 8 个部署步骤（连接 → 环境检查(含磁盘空间) → 镜像准备 → 生成配置 → 上传 → 启动 → 健康检查 → 完成）与实时日志
 - 部署成功后自动打开 Grafana，账号密码 admin / admin；也可点击 "打开 Grafana 面板" 按钮
 
-镜像不在服务器上时自动 `docker pull`；执行机离线时可上传本地镜像包导入（支持弹窗选择或部署前预选，界面附可点击的离线镜像包下载地址）：
+镜像获取方式二选一：**联网**时镜像不在服务器上自动 `docker pull`；**离线**时上传本地镜像包导入（界面显式选择模式，离线模式附带可点击的离线镜像包下载地址）：
 - Grafana 镜像包: https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Grafana
 - Prometheus 镜像包: https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Prometheus
 还支持部署目录数据持久化（Prometheus 指标保留 15 天 / 10GB 自动封顶，防止写满磁盘）、端口冲突检测、一键卸载（可选保留数据）。
