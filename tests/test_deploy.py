@@ -90,6 +90,7 @@ def base_handlers(images_output="prom/prometheus:latest\n"):
         "uname": FakeExec(out="x86_64\n"),      # 执行机架构
         "ss -ltn": FakeExec(out=""),
         "docker images": FakeExec(out=images_output),
+        "docker image inspect": FakeExec(out="linux/amd64\n"),  # 镜像实际架构
         "stat -f": FakeExec(out="ext4\n"),      # 部署目录文件系统
         "up -d": FakeExec(out="[+] Running 3/3\n", code=0),
         "docker compose ps": FakeExec(out=PS_OK),
@@ -685,6 +686,49 @@ def test_pipeline_arch_mismatch_blocked_and_overridable(tmp_path):
     result2 = pipeline2.run()
     assert result2.ok, result2.message
     assert sum(1 for cmd in client2.commands if "docker load" in cmd) == 2
+
+
+def test_pipeline_online_image_arch_mismatch_blocked_and_overridable():
+    """在线路径: 执行机上已有镜像的实际架构与 CPU 不符 -> 弹窗确认, 拒绝则终止.
+
+    (对应现场: 镜像源按错误架构提供镜像, 启动即崩且通常无任何日志;
+    离线包路径已有清单校验, 在线路径此前从不校验.)
+    """
+    handlers = base_handlers()   # 镜像已存在 -> 走 "已存在" 分支的架构校验
+    handlers["uname"] = FakeExec(out="aarch64\n")                     # 执行机 arm64
+    handlers["docker image inspect"] = FakeExec(out="linux/amd64\n")  # 镜像 amd64
+
+    # 拒绝 -> images 步骤失败
+    interaction = ScriptedInteraction(confirms=[False])
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, interaction=interaction,
+                                       events=events)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "不匹配" in result.message
+    assert interaction.asked_confirms[0][0] == "镜像架构不匹配"
+    assert events.status_of("images") == "error"
+    assert events.status_of("config") == "skip"
+
+    # 确认继续 (prometheus/grafana 各弹一次) -> 部署完成
+    interaction_ok = ScriptedInteraction(confirms=[True, True])
+    events_ok = EventRecorder()
+    pipeline2, _, _, _ = build_pipeline(handlers=handlers,
+                                       interaction=interaction_ok,
+                                       events=events_ok)
+    result2 = pipeline2.run()
+    assert result2.ok, result2.message
+    assert len(interaction_ok.asked_confirms) == 2
+    assert any("继续使用架构不匹配" in m for m, _l in events_ok.logs)
+
+
+def test_pipeline_online_image_arch_match_proceeds():
+    handlers = base_handlers()   # inspect=amd64 与 uname=x86_64 匹配
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, events=events)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert any("镜像架构匹配" in m for m, _l in events.logs)
 
 
 def test_pipeline_env_step_reports_arch(tmp_path):

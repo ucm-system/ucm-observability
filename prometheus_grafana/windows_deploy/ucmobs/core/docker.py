@@ -211,6 +211,27 @@ class DockerOps:
         )
         return result.code == 0 and bool(result.out.strip())
 
+    def image_arch(self, image: str) -> Optional[str]:
+        """执行机上镜像的实际平台架构 (docker image inspect), 归一化后返回.
+
+        在线 pull 路径的架构校验依赖它: 镜像源/代理可能给错架构 (如 arm64
+        机器拉到 amd64 镜像, 启动即崩), 离线包路径导入前已用包内清单校验,
+        在线路径此前从不校验. 读取失败 (老 docker / inspect 异常) 返回
+        None, 由上层跳过校验.
+        """
+        image = normalize_image(image)
+        if not image:
+            return None
+        result = self.host.run(
+            "docker image inspect --format '{{.Os}}/{{.Architecture}}' %s"
+            % shlex.quote(image))
+        if result.code != 0 or not result.out.strip():
+            return None
+        # 输出形如 "linux/arm64" / "linux/amd64"; 取架构段归一化
+        platform = result.out.strip().splitlines()[-1]
+        _os, _sep, arch = platform.partition("/")
+        return normalize_arch(arch.strip())
+
     def image_id(self, image: str) -> Optional[str]:
         image = normalize_image(image)
         if not image:
