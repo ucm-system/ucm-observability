@@ -25,7 +25,8 @@ import yaml
 from ..resources import (DASHBOARDS_DIR, DATASOURCE_YML, PROVIDER_YML,
                          load_compose_template, load_prometheus_template)
 from .dashboards import collect_dashboards, write_dashboards
-from .docker import DockerOps, excerpt, normalize_image
+from .docker import (DockerError, DockerOps, excerpt, normalize_image,
+                     peek_tar)
 
 TARGET_RE = re.compile(r"^(\[[0-9a-fA-F:]+\]|[\w.-]+):(\d+)$")
 
@@ -198,6 +199,7 @@ class DeployPipeline:
         self._images: Dict[str, str] = {}
         self._remote_dir = ""
         self._staging = ""
+        self._remote_arch: Optional[str] = None
 
     # ------------------------------------------------------------ 入口
 
@@ -320,6 +322,8 @@ class DeployPipeline:
         self._progress(step, "检查 docker 与 docker compose ...")
         self.docker.check_docker()
         self.docker.ensure_compose()
+        self._progress(step, "检查执行机 CPU 架构 ...")
+        self._remote_arch = self.docker.remote_arch()
         home = self.docker.home_dir()
         self._remote_dir = resolve_deploy_dir(self.config.deploy_dir, home)
         self.log("部署目录: %s" % self._remote_dir)
@@ -469,6 +473,32 @@ class DeployPipeline:
         return self.docker.pull_image(image, on_line=_on_line, on_idle=_on_idle)
 
     def _load_tar(self, step: StepInfo, svc: str, local_tar: str, image: str) -> str:
+        self._check_cancel()
+
+        # 上传前预检: 无效的包立即失败 (避免上传 1GB 后才发现), 并做架构比对
+        try:
+            info = peek_tar(local_tar)
+        except DockerError as exc:
+            raise DeployFailed(str(exc))
+        if info.repo_tag:
+            self.log("[%s] 镜像包内镜像: %s (架构: %s)"
+                 % (svc, info.repo_tag, info.architecture or "未知"))
+        if info.architecture and self._remote_arch \
+                and info.architecture != self._remote_arch:
+            ok = self.interaction.confirm(
+                "镜像架构不匹配",
+                "服务 [%s] 的镜像包架构为 %s, 而执行机 CPU 架构为 %s.\n"
+                "架构不匹配的镜像通常无法运行 (或健康检查失败).\n"
+                "是否仍要导入该镜像包?" % (svc, info.architecture, self._remote_arch),
+            )
+            if not ok:
+                raise DeployFailed(
+                    "镜像包架构不匹配: 包为 %s, 执行机为 %s; 请下载 %s 架构的镜像包"
+                    % (info.architecture, self._remote_arch, self._remote_arch)
+                )
+            self.log("[%s] 用户选择继续导入架构不匹配的镜像包 (%s -> %s)"
+                     % (svc, info.architecture, self._remote_arch), "warn")
+
         images_dir = self._remote_dir + "/images"
         total_size = os.path.getsize(local_tar)
 

@@ -87,6 +87,8 @@ def base_handlers(images_output="prom/prometheus:latest\n"):
         "docker --version": FakeExec(out="Docker version 27.0.3\n"),
         "docker compose version": FakeExec(out="Docker Compose version v2.29\n"),
         "echo $HOME": FakeExec(out="/root\n"),
+        "uname": FakeExec(out="x86_64\n"),      # 执行机架构
+        "sha256sum": FakeExec(out=""),           # 镜像包校验: 空输出 -> 跳过对比
         "ss -ltn": FakeExec(out=""),
         "docker images": FakeExec(out=images_output),
         "up -d": FakeExec(out="[+] Running 3/3\n", code=0),
@@ -121,6 +123,28 @@ def write_custom_dashboard(tmp_path, name="custom.json", payload=None):
 def write_image_tar(tmp_path, name="prom.tar"):
     path = tmp_path / name
     path.write_bytes(b"\0" * 4096)
+    return str(path)
+
+
+def docker_save_tar(tmp_path, name="prom.tar", tag="prom/prometheus:latest",
+                    arch="amd64"):
+    """构造 docker save 形状的镜像包 (manifest.json + config 含 architecture)."""
+    import io
+    import json
+    import tarfile
+    path = tmp_path / name
+    manifest = json.dumps([{"Config": "cfg.json", "RepoTags": [tag],
+                            "Layers": ["layer/"]}], ensure_ascii=False)
+    config = json.dumps({"architecture": arch, "os": "linux"})
+    with tarfile.open(str(path), "w") as tar:
+        for fname, data in (("manifest.json", manifest), ("cfg.json", config)):
+            info = tarfile.TarInfo(fname)
+            info.size = len(data.encode("utf-8"))
+            tar.addfile(info, io.BytesIO(data.encode("utf-8")))
+        info = tarfile.TarInfo("layer.bin")
+        payload = b"\0" * 512
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
     return str(path)
 
 
@@ -518,6 +542,77 @@ def test_pipeline_offline_mode_without_tar_fails_cleanly(tmp_path):
     assert "离线模式" in result.message
     assert not any("docker pull" in cmd for cmd in client.commands)
     assert events.status_of("images") == "error"
+
+
+def test_pipeline_corrupt_tar_fails_before_upload(tmp_path):
+    """镜像包不是有效 tar: 上传前即失败, 不白传大文件 (sha/diffID 问题前置拦截)."""
+    handlers = base_handlers(images_output="")  # 镜像不存在 -> 走离线包
+    handlers.pop("docker pull", None)
+    handlers["docker images"] = FakeExec(out="")
+    handlers.update(_df_handlers(80000))
+    handlers["images/p.tar"] = FakeExec(out="Loaded image: prom/prometheus:latest\n")
+    sftp = FakeSFTP()
+    bad_tar = tmp_path / "grafana_corrupt.tar"
+    bad_tar.write_bytes(b"HTML error page instead of a tarball" * 100)
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       offline_mode=True,
+                       offline_tars={"prometheus": write_image_tar(tmp_path, "p.tar"),
+                                     "grafana": str(bad_tar)})
+    pipeline, _, client, _ = build_pipeline(handlers=handlers, config=cfg,
+                                             sftp=sftp)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "无法读取" in result.message
+    # 失败发生在上传前: grafana 坏包没有进 SFTP
+    uploaded = [remote for _local, remote in sftp.puts]
+    assert not any("grafana_corrupt" in r for r in uploaded)
+    assert not any("docker load" in cmd for cmd in client.commands
+                   if "grafana_corrupt" in cmd)
+
+
+def test_pipeline_arch_mismatch_blocked_and_overridable(tmp_path):
+    """镜像包架构 (arm64) 与执行机 (x86_64) 不符: 默认弹窗确认, 拒绝则终止."""
+    handlers = base_handlers(images_output="")
+    handlers.pop("docker pull", None)
+    handlers["docker images"] = FakeExec(out="")
+    handlers.update(_df_handlers(80000))
+    handlers["images/grafana.tar"] = FakeExec(out="Loaded image: grafana/grafana:latest\n")
+    handlers["images/prom.tar"] = FakeExec(out="Loaded image: prom/prometheus:latest\n")
+    prom_tar = docker_save_tar(tmp_path, "prom.tar", arch="amd64")
+    graf_tar = docker_save_tar(tmp_path, "grafana.tar",
+                               tag="grafana/grafana:latest", arch="arm64")
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       offline_mode=True,
+                       offline_tars={"prometheus": prom_tar, "grafana": graf_tar})
+
+    # 拒绝弹窗 -> 终止
+    interaction = ScriptedInteraction(confirms=[False])
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, config=cfg,
+                                      interaction=interaction, events=events)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "架构不匹配" in result.message
+    assert interaction.asked_confirms and interaction.asked_confirms[0][0] == "镜像架构不匹配"
+    assert events.status_of("images") == "error"
+
+    # 确认继续 -> 完成导入
+    interaction_ok = ScriptedInteraction(confirms=[True])
+    pipeline2, _, client2, _ = build_pipeline(handlers=handlers, config=cfg,
+                                              interaction=interaction_ok)
+    result2 = pipeline2.run()
+    assert result2.ok, result2.message
+    assert sum(1 for cmd in client2.commands if "docker load" in cmd) == 2
+
+
+def test_pipeline_env_step_reports_arch(tmp_path):
+    """环境检查阶段记录执行机架构 (uname), 供镜像包架构比对."""
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=base_handlers(), events=events)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert pipeline._remote_arch == "amd64"
+    assert any("检查执行机 CPU 架构" in msg for _key, msg in events.progress)
 
 
 def test_pipeline_online_mode_ignores_stale_preselection(tmp_path):

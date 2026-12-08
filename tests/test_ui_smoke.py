@@ -444,6 +444,33 @@ def _tar_file(tmp_path, name, size_kb=64):
     return str(path)
 
 
+def _docker_tar(tmp_path, name, tag="grafana/grafana:latest", arch="amd64",
+               size_kb=64):
+    """构造 docker save 形状的镜像包 (manifest.json + config 含 architecture)."""
+    import io
+    import json
+    import tarfile
+    path = tmp_path / name
+    config = json.dumps({"architecture": arch, "os": "linux",
+                         "rootfs": {"type": "layers", "diff_ids": []}})
+    manifest = json.dumps([{"Config": "config.json", "RepoTags": [tag],
+                            "Layers": []}])
+    padding = io.BytesIO()
+    padding.write(b"\0" * (size_kb * 1024))
+    padding.seek(0)
+    with tarfile.open(str(path), "w") as tar:
+        def _add(fname, data):
+            info = tarfile.TarInfo(fname)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        _add("manifest.json", manifest.encode("utf-8"))
+        _add("config.json", config.encode("utf-8"))
+        info = tarfile.TarInfo("layer.bin")
+        info.size = padding.getbuffer().nbytes
+        tar.addfile(info, padding)
+    return str(path)
+
+
 def test_image_mode_default_online(app):
     assert app.var_offline.get() is False
     _flush(app)
@@ -473,14 +500,20 @@ def test_image_mode_switch_toggles_frames(app):
 
 
 def test_pick_tar_stores_path_and_collect_uses_it(app, monkeypatch, tmp_path):
-    tar = _tar_file(tmp_path, "grafana_grafana_latest.tar")
+    tar = _docker_tar(tmp_path, "grafana_grafana_latest.tar",
+                      tag="grafana/grafana:latest", arch="amd64")
+    errors = []
+    monkeypatch.setattr(app_mod.messagebox, "showerror",
+                        lambda title, msg: errors.append((title, msg)))
     monkeypatch.setattr(app_mod.filedialog, "askopenfilename", lambda **_kw: tar)
     app.var_offline.set(True)
     app._apply_image_mode()
 
     app._on_pick_tar("grafana")
+    assert errors == []  # 选包预检 (peek + 旁挂 sha256) 不报错
     assert app.offline_tars["grafana"] == tar
     assert "grafana_grafana_latest.tar" in app.var_tar_graf.get()
+    assert "amd64" in app.var_tar_graf.get()
 
     config = app._collect_config()
     assert config.offline_mode is True
@@ -494,11 +527,66 @@ def test_pick_tar_stores_path_and_collect_uses_it(app, monkeypatch, tmp_path):
     assert config.offline_tars == {}
 
 
+def test_pick_tar_rejects_invalid_package(app, monkeypatch, tmp_path):
+    """非镜像包文件: 选包即拒绝, 不入库不展示."""
+    junk = _tar_file(tmp_path, "not_a_docker_tar.tar")
+    errors = []
+    monkeypatch.setattr(app_mod.messagebox, "showerror",
+                        lambda title, msg: errors.append((title, msg)))
+    monkeypatch.setattr(app_mod.filedialog, "askopenfilename", lambda **_kw: junk)
+    app.var_offline.set(True)
+    app._apply_image_mode()
+
+    app._on_pick_tar("prometheus")
+    assert errors and errors[0][0] == "镜像包无效"
+    assert "prometheus" not in app.offline_tars
+    assert app.var_tar_prom.get() == ""
+
+
+def test_pick_tar_rejects_failed_sidecar_sha256(app, monkeypatch, tmp_path):
+    """旁挂 .sha256 与文件内容不一致: 拒绝 (下载站校验文件实测)."""
+    tar = _docker_tar(tmp_path, "grafana.tar", size_kb=16)
+    (tmp_path / "grafana.tar.sha256").write_text(
+        "0" * 64 + "  grafana.tar\n", encoding="utf-8")
+    errors = []
+    monkeypatch.setattr(app_mod.messagebox, "showerror",
+                        lambda title, msg: errors.append((title, msg)))
+    monkeypatch.setattr(app_mod.filedialog, "askopenfilename", lambda **_kw: tar)
+    app.var_offline.set(True)
+    app._apply_image_mode()
+
+    app._on_pick_tar("grafana")
+    assert errors and errors[0][0] == "镜像包校验失败"
+    assert "grafana" not in app.offline_tars
+
+
+def test_pick_tar_accepts_matching_sidecar_sha256(app, monkeypatch, tmp_path):
+    """旁挂 .sha256 匹配: 通过并入库, 日志出现校验通过."""
+    import hashlib
+    tar = _docker_tar(tmp_path, "grafana.tar", size_kb=16)
+    digest = hashlib.sha256(open(tar, "rb").read()).hexdigest()
+    (tmp_path / "grafana.tar.sha256").write_text(
+        "%s  grafana.tar\n" % digest, encoding="utf-8")
+    errors = []
+    monkeypatch.setattr(app_mod.messagebox, "showerror",
+                        lambda title, msg: errors.append((title, msg)))
+    monkeypatch.setattr(app_mod.filedialog, "askopenfilename", lambda **_kw: tar)
+    app.var_offline.set(True)
+    app._apply_image_mode()
+
+    app._on_pick_tar("grafana")
+    _flush(app)
+    assert errors == []
+    assert app.offline_tars["grafana"] == tar
+    assert "sha256 校验通过" in app.txt_log.get("1.0", "end")
+
+
 def test_offline_deploy_requires_tars(app, monkeypatch, tmp_path, no_dialogs):
     errors = []
     monkeypatch.setattr(app_mod.messagebox, "showerror",
                         lambda title, msg: errors.append((title, msg)))
-    tar = _tar_file(tmp_path, "prom.tar")
+    tar = _docker_tar(tmp_path, "prom.tar",
+                      tag="prom/prometheus:latest", arch="amd64")
     monkeypatch.setattr(app_mod.filedialog, "askopenfilename", lambda **_kw: tar)
 
     app.var_offline.set(True)
@@ -516,9 +604,9 @@ def test_offline_deploy_requires_tars(app, monkeypatch, tmp_path, no_dialogs):
 
 
 def test_image_mode_and_tars_roundtrip_config(app, tmp_path, monkeypatch, no_dialogs):
+    tar = _docker_tar(tmp_path, "prom.tar", tag="prom/prometheus:latest")
     monkeypatch.setattr(app_mod.filedialog, "askopenfilename",
-                        lambda **_kw: str(tmp_path / "prom.tar"))
-    (tmp_path / "prom.tar").write_bytes(b"x" * 1024)
+                        lambda **_kw: tar)
     app.var_offline.set(True)
     app._apply_image_mode()
     app._on_pick_tar("prometheus")
