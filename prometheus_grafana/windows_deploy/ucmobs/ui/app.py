@@ -1043,7 +1043,8 @@ class DeployApp(tk.Tk):
             return
         if not messagebox.askyesno(
                 "确认卸载",
-                "将在执行机上执行 docker compose down 停止并移除容器.\n是否继续?"):
+                "将在执行机上停止并移除监控栈容器 (自动探测 docker compose / "
+                "docker-compose).\n是否继续?"):
             return
         remote_dir = self._current_remote_dir()
         remove_data = messagebox.askyesno(

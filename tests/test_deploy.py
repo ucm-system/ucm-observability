@@ -943,6 +943,7 @@ def test_pipeline_emits_progress_messages():
 def test_uninstall_stops_and_removes_data():
     handlers = {
         "test -d": FakeExec(out="yes\n"),
+        "docker compose version": FakeExec(out="Docker Compose version v2.29\n"),
         "down": FakeExec(out="[+] Running 2/2\n", code=0),
         "rm -rf": FakeExec(code=0),
     }
@@ -956,6 +957,8 @@ def test_uninstall_stops_and_removes_data():
     assert events.status_of("stop") == "ok"
     assert events.status_of("clean") == "ok"
     assert any("rm -rf" in cmd for cmd in client.commands)
+    # 卸载会先探测 compose 形式, 再按探测结果拼 down 命令
+    assert any("docker compose down" in cmd for cmd in client.commands)
 
 
 def test_uninstall_missing_dir_is_ok():
@@ -973,6 +976,7 @@ def test_uninstall_missing_dir_is_ok():
 def test_uninstall_down_failure_skips_clean():
     handlers = {
         "test -d": FakeExec(out="yes\n"),
+        "docker compose version": FakeExec(out="Docker Compose version v2.29\n"),
         "down": FakeExec(out="error\n", code=1),
     }
     client = FakeSSHClient(handlers=handlers)
@@ -989,6 +993,7 @@ def test_uninstall_down_failure_skips_clean():
 def test_uninstall_keeps_data_when_asked():
     handlers = {
         "test -d": FakeExec(out="yes\n"),
+        "docker compose version": FakeExec(out="Docker Compose version v2.29\n"),
         "down": FakeExec(out="", code=0),
     }
     client = FakeSSHClient(handlers=handlers)
@@ -1000,3 +1005,27 @@ def test_uninstall_keeps_data_when_asked():
     assert flow.run() is True
     assert not any("rm -rf" in cmd for cmd in client.commands)
     assert "保留" in events.step_message("clean")
+
+
+def test_uninstall_uses_standalone_compose_when_plugin_missing():
+    """现场回退 (2026-12-08): 执行机只有独立版 docker-compose、没有插件版时,
+    卸载 down 之前必须探测 compose 形式并用 docker-compose 拼命令,
+    否则报 'compose' is not a docker command."""
+    handlers = {
+        "test -d": FakeExec(out="yes\n"),
+        "docker compose version": FakeExec(
+            code=1, err="docker: 'compose' is not a docker command.\n"),
+        "docker-compose --version": FakeExec(out="docker-compose version 1.29.2\n"),
+        "down": FakeExec(out="[+] Running 2/2\n", code=0),
+        "rm -rf": FakeExec(code=0),
+    }
+    client = FakeSSHClient(handlers=handlers)
+    host = RemoteHost(client_factory=lambda *a: client)
+    host.connect("h", 22, "u", "p")
+    docker = DockerOps(host)
+    events = EventRecorder()
+    flow = UninstallFlow(docker, "/root/ucm-observability", events, remove_data=True)
+    assert flow.run() is True
+    commands = "\n".join(client.commands)
+    assert "docker-compose down" in commands
+    assert "docker compose down" not in commands
