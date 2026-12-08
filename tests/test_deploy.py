@@ -90,6 +90,7 @@ def base_handlers(images_output="prom/prometheus:latest\n"):
         "uname": FakeExec(out="x86_64\n"),      # 执行机架构
         "ss -ltn": FakeExec(out=""),
         "docker images": FakeExec(out=images_output),
+        "stat -f": FakeExec(out="ext4\n"),      # 部署目录文件系统
         "up -d": FakeExec(out="[+] Running 3/3\n", code=0),
         "docker compose ps": FakeExec(out=PS_OK),
         "command -v curl": FakeExec(out="yes\n"),
@@ -486,6 +487,50 @@ def test_pipeline_disk_check_unavailable_warns_and_continues():
     result = pipeline.run()
     assert result.ok, result.message
     assert any("跳过空间检查" in m for m, _l in events.logs)
+
+
+# ------------------------------------------------------------ 文件系统检查 (NFS)
+
+
+def test_pipeline_nfs_deploy_dir_user_declines():
+    """部署目录在 NFS 上且用户拒绝: env 步骤失败, 提示改用本地磁盘."""
+    handlers = base_handlers()
+    handlers["stat -f"] = FakeExec(out="nfs4\n")
+    interaction = ScriptedInteraction(confirms=[False])
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers,
+                                        interaction=interaction, events=events)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "NFS" in result.message
+    assert interaction.asked_confirms[0][0] == "部署目录在 NFS 上"
+    assert events.status_of("env") == "error"
+    assert events.status_of("images") == "skip"
+
+
+def test_pipeline_nfs_deploy_dir_user_accepts_continues():
+    """用户确认在 NFS 上继续: 部署照常完成, 日志留有警告."""
+    handlers = base_handlers()
+    handlers["stat -f"] = FakeExec(out="nfs\n")
+    interaction = ScriptedInteraction(confirms=[True])
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers,
+                                        interaction=interaction, events=events)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert interaction.asked_confirms[0][0] == "部署目录在 NFS 上"
+    assert any("用户选择在 NFS 部署目录上继续" in m for m, _l in events.logs)
+
+
+def test_pipeline_fs_type_unavailable_warns_and_continues():
+    """无法识别文件系统类型 (stat 不可用): 记录警告后继续, 不阻断部署."""
+    handlers = base_handlers()
+    handlers["stat -f"] = FakeExec(code=1, err="stat: invalid option")
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, events=events)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert any("跳过文件系统检查" in m for m, _l in events.logs)
 
 
 # ------------------------------------------------------------ 镜像获取策略
