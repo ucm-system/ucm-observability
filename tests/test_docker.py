@@ -365,7 +365,7 @@ def test_compose_up_stream_output():
     result = docker.compose_up("/srv/ucm", on_line=lines.append)
     assert result.code == 0
     assert lines[0].startswith("[+]")
-    assert client.commands[0] == "cd /srv/ucm && docker compose up -d"
+    assert client.commands[0] == "cd /srv/ucm && docker compose up -d --force-recreate"
 
 
 def test_compose_ps():
@@ -392,7 +392,7 @@ def test_compose_v1_command_style():
     ])
     docker.ensure_compose()
     docker.compose_up("/srv/x")
-    assert client.commands[-1] == "cd /srv/x && docker-compose up -d"
+    assert client.commands[-1] == "cd /srv/x && docker-compose up -d --force-recreate"
 
 
 def test_compose_logs_command():

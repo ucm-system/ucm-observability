@@ -92,7 +92,7 @@ pythonw deploy_client.pyw     # 或双击 deploy_client.pyw
 | 3 | 准备镜像 | 见 §6 "镜像获取方式" (联网 pull / 离线导入) | 联网: 可重试 pull / 换离线包 / 终止; 离线: 检查是否已选镜像包 |
 | 4 | 生成配置 | 按填写的 vLLM 地址生成 `prometheus.yml`, 按镜像/端口改写 `docker-compose.yaml` (含数据保留上限), 收集内置+自定义面板 | 一般为面板 JSON 无效, 按日志提示修改文件 |
 | 5 | 上传文件 | 把配置/面板/编排文件上传到执行机部署目录 | 检查磁盘空间与目录权限 |
-| 6 | 启动服务 | 远程执行 `docker compose up -d` | 日志会附上 `docker compose logs` 输出, 定位失败原因 |
+| 6 | 启动服务 | 远程执行 `docker compose up -d --force-recreate`(强制重建容器, 新配置立即生效) | 日志会附上 `docker compose logs` 输出, 定位失败原因 |
 | 7 | 健康检查 | 确认容器全部运行, 轮询 Grafana `/api/health` 直到就绪 | 查看日志中的 compose 输出; 常见为镜像架构不符或端口映射被占用 |
 | 8 | 部署完成 | 输出访问地址汇总, 自动打开浏览器 | — |
 
@@ -131,7 +131,7 @@ pythonw deploy_client.pyw     # 或双击 deploy_client.pyw
 
 点击 **卸载…** (需先连接测试):
 1. 确认提示: 停止并移除监控栈容器 (`docker compose down`);
-2. 选择是否删除部署目录与历史数据 (Prometheus 指标、Grafana 配置与已导入面板)。
+2. 选择是否删除部署目录与历史数据 (Prometheus 指标、Grafana 配置与已导入面板); 弹窗中会显示**实际解析的部署目录绝对路径** (而非默认目录)。
 
 选择保留数据时, 下次重新部署会沿用原有数据。
 
@@ -180,7 +180,7 @@ docker compose up -d
 - 部署多个 vLLM 实例时每个实例一个输入框, 会生成多个 scrape job。
 
 **Q: 想换端口/换镜像重新部署?**
-直接修改配置再点 "开始部署", 会重新生成配置并 `docker compose up -d` 重建容器, 已存在的镜像不会重新下载。
+直接修改配置再点 "开始部署", 会重新生成配置并 `docker compose up -d --force-recreate` 强制重建容器 (新的采集目标/端口/镜像立即生效), 已存在的镜像不会重新下载。
 
 **Q: 需要协助排查?**
 点击 **导出日志…** 保存完整日志, 反馈给维护者。
