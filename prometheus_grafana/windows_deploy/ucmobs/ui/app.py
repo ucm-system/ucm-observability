@@ -29,6 +29,7 @@ from ..core.docker import (DockerError, DockerOps, parse_sha256_text,
                            peek_tar, sha256_file)
 from ..core.remote import RemoteHost
 from ..resources import compose_defaults
+from .browse import RemoteDirBrowser
 
 try:
     import paramiko  # noqa: F401
@@ -345,17 +346,24 @@ class DeployApp(tk.Tk):
         # 默认联网模式: 收起离线区
         self._apply_image_mode()
 
-        # 部署目录
+        # 部署目录 (可手输, 也可浏览远端目录选择)
         ttk.Label(cfg, text="部署目录:").grid(row=4, column=0, sticky="w")
-        self.ent_deploy_dir = ttk.Entry(cfg, textvariable=self.var_deploy_dir)
-        self.ent_deploy_dir.grid(row=4, column=1, sticky="ew", padx=6, pady=3)
+        dir_row = ttk.Frame(cfg)
+        dir_row.grid(row=4, column=1, sticky="ew", padx=6, pady=3)
+        dir_row.columnconfigure(0, weight=1)
+        self.ent_deploy_dir = ttk.Entry(dir_row, textvariable=self.var_deploy_dir)
+        self.ent_deploy_dir.grid(row=0, column=0, sticky="ew")
+        self.btn_browse_dir = ttk.Button(dir_row, text="浏览…", width=10,
+                                         command=self._on_browse_dir)
+        self.btn_browse_dir.grid(row=0, column=1, sticky="e", padx=(6, 0))
         self.ent_deploy_dir.bind("<FocusOut>",
                                  lambda _e: self._refresh_dir_info_async())
         self.lbl_dir_hint = ttk.Label(
             cfg,
             text="用途: 存放 docker-compose.yaml / prometheus.yml / 面板 JSON 与监控数据 "
                  "(prom-data, grafana-data); 离线镜像包导入后自动删除. "
-                 "支持 ~ 与绝对路径, 建议放数据盘并预留 2GB 以上 (如 /data/ucm-observability)",
+                 "可手输或点 \"浏览…\" 在执行机上选择/新建目录; 支持 ~ 与绝对路径, "
+                 "建议放数据盘并预留 2GB 以上 (如 /data/ucm-observability)",
             foreground="#666666", wraplength=680, justify="left")
         self.lbl_dir_hint.grid(row=5, column=0, columnspan=4, sticky="w", padx=6)
         self.var_dir_info = tk.StringVar(
@@ -766,6 +774,60 @@ class DeployApp(tk.Tk):
                           % (resolved, format_free_mb(free_mb)))
         except Exception as exc:
             self.post(self.var_dir_info.set, "部署目录解析失败: %s" % exc)
+
+    # ------------------------------------------------------------ 部署目录浏览
+
+    def _on_browse_dir(self):
+        """打开远端目录浏览器选部署目录; 未连接时先用当前凭据自动连接."""
+        if self.busy:
+            return
+        host = self.var_host.get().strip()
+        user = self.var_user.get().strip()
+        if not host or not user:
+            messagebox.showerror("缺少信息", "请先填写执行机主机地址和用户名")
+            return
+        self.set_status("正在打开远端目录浏览...")
+        threading.Thread(target=self._worker_browse_dir, daemon=True).start()
+
+    def _worker_browse_dir(self):
+        """后台确保 SSH 连接并解析 home/初始目录, 再回到主线程开对话框."""
+        try:
+            if not self._ensure_deps():
+                self.post(self.set_status, "依赖缺失")
+                return
+            if not self.remote.is_connected():
+                host = self.var_host.get().strip()
+                port = int(self.var_port.get().strip() or "22")
+                user = self.var_user.get().strip()
+                password = self.var_password.get()
+                self.log("正在连接 %s@%s:%s ..." % (user, host, port))
+                self.remote.close()
+                self.remote.connect(host, port, user, password)
+                self.log("SSH 连接成功", "ok")
+                self.post(self.var_conn_state.set, "已连接 %s@%s" % (user, host))
+            home = DockerOps(self.remote).home_dir()
+            initial = resolve_deploy_dir(self.var_deploy_dir.get(), home)
+            self.post(self._open_dir_browser, home, initial)
+        except Exception as exc:
+            self.log("无法打开目录浏览: %s" % exc, "error")
+            self.post(self.set_status, "目录浏览失败")
+            self.notify("无法浏览目录",
+                        "连接/浏览执行机目录失败:\n%s\n\n请核对主机地址、端口、"
+                        "用户名与密码 (可先点 \"连接测试\")" % exc, "error")
+
+    def _open_dir_browser(self, home, initial):
+        """主线程打开远端目录浏览器 (连接与 home 已就绪)."""
+        if self.busy:
+            return
+
+        def _chosen(path):
+            self.var_deploy_dir.set(path)
+            self.log("部署目录已选择: %s" % path)
+            self.set_status("部署目录: %s" % path)
+            self._refresh_dir_info_async()
+
+        RemoteDirBrowser(self, remote=self.remote, home=home, initial=initial,
+                         on_choose=_chosen)
 
     # ------------------------------------------------------------ 离线镜像包
 
