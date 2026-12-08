@@ -107,6 +107,25 @@ pythonw deploy_client.pyw     # 或双击 deploy_client.pyw
 
 > 镜像包**不做 sha256 一致性校验** — 镜像包可能随下载站更新, 无需与历史哈希保持一致; `docker load` 失败时 docker 的原始报错会直接显示在日志中。
 
+### 6.1 如何制作离线镜像包
+
+**方式 A — 有 Docker 的机器** (任意架构均可, 注意按执行机架构选择平台):
+
+```bash
+docker pull --platform linux/arm64 grafana/grafana:11.6.0
+docker save grafana/grafana:11.6.0 -o grafana-11.6.0-arm64.tar
+```
+
+**方式 B — 没装 Docker 的机器** (Windows/Mac/Linux 均可, 仅需 Python 3):
+
+```bash
+python tools/fetch_image_tar.py grafana/grafana:11.6.0 --arch arm64
+```
+
+该脚本通过 Registry API 直接下载指定平台的镜像并组装成 `docker save` 格式的 tar (多镜像源自动回退、断点续传、逐层 sha256 校验), 产物与方式 A 等价 — `docker load -i` 或本工具的离线模式均可导入。
+
+> Docker Hub 在国内网络下常被重置/限流, 脚本内置了若干公共加速器; 若执行机 pull 报 `toomanyrequests` 或超时, 也应改用离线包路径。
+
 第 3 步 (准备镜像) 的内部逻辑, 对 Prometheus 和 Grafana 分别执行:
 
 1. 镜像在执行机上 **已存在** → 跳过 (两种模式相同);
