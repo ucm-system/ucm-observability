@@ -130,7 +130,7 @@ pythonw deploy_client.pyw     # 或双击 deploy_client.pyw
 ## 8. 卸载
 
 点击 **卸载…** (需先连接测试):
-1. 确认提示: 停止并移除监控栈容器 (`docker compose down`);
+1. 确认提示: 停止并移除监控栈容器 (compose down; 工具会自动探测执行机上可用的形式 — 插件版 `docker compose` 或独立版 `docker-compose`);
 2. 选择是否删除部署目录与历史数据 (Prometheus 指标、Grafana 配置与已导入面板); 弹窗中会显示**实际解析的部署目录绝对路径** (而非默认目录)。
 
 选择保留数据时, 下次重新部署会沿用原有数据。

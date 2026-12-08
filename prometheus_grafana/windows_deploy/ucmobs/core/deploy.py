@@ -765,6 +765,11 @@ class UninstallFlow:
         if not self._remote_dir_exists():
             self.events.on_log("部署目录不存在, 无需停止: %s" % self.remote_dir)
             return "无已部署服务"
+        # 卸载不走部署流水线的 env 步骤, compose 形式 (插件版 `docker compose` /
+        # 独立版 `docker-compose`) 从未被探测, DockerOps 默认按插件版拼命令 —
+        # 只有独立版 docker-compose 的执行机会报 'compose' is not a docker
+        # command. 先探测再 down.
+        self.docker.ensure_compose()
         result = self.docker.compose_down(
             self.remote_dir,
             on_line=lambda line: self.events.on_progress(step, line),
