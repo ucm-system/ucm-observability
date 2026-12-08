@@ -112,6 +112,7 @@ class DeployConfig:
     vllm_targets: List[str] = field(default_factory=list)
     deploy_dir: str = "~/ucm-observability"
     custom_dashboards: List[str] = field(default_factory=list)
+    offline_mode: bool = False
     offline_tars: Dict[str, str] = field(default_factory=dict)
     health_timeout: float = 90.0
 
@@ -383,12 +384,26 @@ class DeployPipeline:
             return image
 
         preselected = self.config.offline_tars.get(svc)
-        if preselected:
-            if os.path.isfile(preselected):
-                self.log("[%s] 使用预选离线镜像包: %s" % (svc, preselected))
+        if preselected and not os.path.isfile(preselected):
+            self.log("[%s] 预选镜像包已不存在, 忽略: %s" % (svc, preselected), "warn")
+            preselected = None
+
+        # 离线模式: 只用本地镜像包, 绝不 docker pull
+        if self.config.offline_mode:
+            if preselected:
+                self.log("[%s] 离线模式: 使用本地镜像包 %s" % (svc, preselected))
                 self._images[svc] = self._load_tar(step, svc, preselected, image)
                 return self._images[svc]
-            self.log("[%s] 预选镜像包已不存在, 忽略: %s" % (svc, preselected), "warn")
+            raise DeployFailed(
+                "离线模式下无法获取服务 [%s] 的镜像 %s: 执行机上不存在该镜像, "
+                "且未选择本地镜像包. 请选择 Prometheus/Grafana 镜像包后重试, "
+                "或切换为联网模式自动拉取" % (svc, image)
+            )
+
+        if preselected:
+            self.log("[%s] 使用预选离线镜像包: %s" % (svc, preselected))
+            self._images[svc] = self._load_tar(step, svc, preselected, image)
+            return self._images[svc]
 
         self._progress(step, "[%s] 镜像 %s 不存在, 自动 docker pull ..." % (svc, image))
         result = self._pull(step, image)

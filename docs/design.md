@@ -152,6 +152,7 @@ class DeployConfig:
     vllm_targets: list = field(default_factory=list)   # host:port
     deploy_dir: str = "~/ucm-observability"
     custom_dashboards: list = field(default_factory=list)  # 本地路径
+    offline_mode: bool = False                          # True=离线导入镜像包(不 pull)
     offline_tars: dict = field(default_factory=dict)   # {"prometheus"/"grafana": tar 路径}
 
 @dataclass
@@ -189,14 +190,18 @@ class DeployPipeline:
 ```
 镜像已存在于服务器?
 ├─ 是 ──► 跳过 (日志: 镜像已存在)
-└─ 否 ──► 界面是否预选本地镜像包 (offline_tars[svc])?
-          ├─ 是 ──► 上传 tar (进度) → docker load → 校验镜像出现 → 完成
-          └─ 否 ──► 自动 docker pull (流式日志)
-                    ├─ 成功 ──► 完成
-                    └─ 失败 ──► 交互钩子 choose_image_source:
-                                ├─ "pull": 重试 pull
-                                ├─ "tar":  pick_tar_file → 上传+load 流程
-                                └─ "abort": 终止部署
+└─ 否 ──► offline_mode (离线模式)?
+          ├─ 是 ──► offline_tars[svc] 已选?
+          │         ├─ 是 ──► 上传 tar (进度) → docker load → 校验镜像出现 → 完成 (绝不 pull)
+          │         └─ 否 ──► 失败: 提示选择镜像包或切换联网模式
+          └─ 否 ──► 界面是否预选本地镜像包 (offline_tars[svc], 兼容旧配置)?
+                    ├─ 是 ──► 上传 tar (进度) → docker load → 校验镜像出现 → 完成
+                    └─ 否 ──► 自动 docker pull (流式日志)
+                              ├─ 成功 ──► 完成
+                              └─ 失败 ──► 交互钩子 choose_image_source:
+                                          ├─ "pull": 重试 pull
+                                          ├─ "tar":  pick_tar_file → 上传+load 流程
+                                          └─ "abort": 终止部署
 ```
 
 ## 5. 部署步骤流设计 (8 步)
@@ -205,7 +210,7 @@ class DeployPipeline:
 |---|-----|------|----------|------------------|
 | 1 | connect | 连接执行机 | SSH 连接 + 系统信息 | `正在连接 root@10.0.0.5:22 ...`、`SSH 连接成功` |
 | 2 | env | 检查环境 | docker 版本、compose 检测、部署目录解析、磁盘剩余空间检查(不足 2GB 需确认)、端口占用检测(冲突需确认) | `docker 27.0.3 已安装`、`部署目录所在磁盘剩余 78.1GB`、`端口 9090/3000 空闲` |
-| 3 | images | 准备镜像 | 逐服务: 已存在跳过 / 预选包导入 / 自动 pull / 失败交互 | `prom/prometheus:latest 不存在,开始 docker pull...`、`上传镜像包 45% (120MB/266MB)` |
+| 3 | images | 准备镜像 | 逐服务: 已存在跳过; 离线模式用所选包导入(缺包报错, 不 pull); 联网模式预选包兼容导入 / 自动 pull / 失败交互 | `离线模式: 使用本地镜像包 ...`、`prom/prometheus:latest 不存在,开始 docker pull...`、`上传镜像包 45% (120MB/266MB)` |
 | 4 | config | 生成配置 | 本地暂存: 按目标生成 prometheus.yml、改写 compose(镜像/端口/持久化/自启/指标保留上限)、收集面板(内置+自定义) | `生成 prometheus.yml: 2 个采集目标`、`面板 7 个: 内置 5 + 自定义 2` |
 | 5 | upload | 上传文件 | SFTP 上传暂存目录(逐文件进度) | `上传 docker-compose.yaml 完成`、`上传 dashboards/grafana_vllm.json` |
 | 6 | start | 启动服务 | `docker compose up -d`(流式输出) | compose 输出逐行入日志 |
@@ -227,7 +232,7 @@ class DeployPipeline:
 - **整体布局**: 两列 — 左列 (SSH 连接区 + 部署配置区) 放入 Canvas + 垂直滚动条的滚动容器, 小屏幕下内容放不下时鼠标滚轮滑动 (指针在左列区域内才接管滚轮, 不干扰日志区); 右列为步骤面板 + 日志区; 操作按钮横跨底部; 初始窗口 1080x680, 最小 900x620;
 
 - **SSH 连接区**: 主机/端口/用户名/密码(显示密码切换) + `连接测试`/`断开` + 连接状态;连接成功后保存主机/端口/用户名(密码不保存)到用户目录 JSON,下次自动回填;
-- **部署配置区**: 镜像名(从 compose 默认回填)+ 端口、部署目录(用户自配置,附用途说明提示;连接后显示实际绝对路径与磁盘剩余空间,输入框失焦时后台刷新)、离线镜像包预选(两个文件选择,可选;预选区附可点击的下载链接,复用 IMAGE_DOWNLOAD_URLS,拉取失败弹窗同源)、vLLM 目标输入行(一个服务一个输入框,"+ 添加服务"/"✕" 增删,失焦即时校验并标红;格式提示: 推荐 ip:port,兼容 http://ip:port 与 http://ip:port/v1,统一经 normalize_target 归一化)、自定义面板列表(添加/移除,添加时即时校验并列出标题);
+- **部署配置区**: 镜像获取方式单选(联网: 自动 docker pull / 离线: 导入本地镜像包, `_apply_image_mode` 互斥切换 — 联网显示镜像名输入, 离线显示镜像包选择与可点击下载链接 IMAGE_DOWNLOAD_URLS;端口常显)、部署目录(用户自配置,附用途说明提示;连接后显示实际绝对路径与磁盘剩余空间,输入框失焦时后台刷新)、vLLM 目标输入行(一个服务一个输入框,"+ 添加服务"/"✕" 增删,失焦即时校验并标红;格式提示: 推荐 ip:port,兼容 http://ip:port 与 http://ip:port/v1,统一经 normalize_target 归一化)、自定义面板列表(添加/移除,添加时即时校验并列出标题);模式与镜像包路径持久化到 JSON;
 - **步骤面板**: 8 行步骤,状态图标 `○ 待执行 / ● 进行中 / ✓ 完成 / ✗ 失败 / − 跳过`,当前步骤行显示实时详情文本;底部总进度条;
 - **操作区**: `开始部署`、`卸载…`、`打开 Grafana 面板`(部署成功后启用,`webbrowser.open`)、`清空日志`、`导出日志`;成功后同时自动打开浏览器并记录日志;
 - **日志区**: 彩色级别标签(`[信息]/[成功]/[警告]/[错误]`),步骤头行 `==== 步骤 3/8: 准备镜像 ====`;
