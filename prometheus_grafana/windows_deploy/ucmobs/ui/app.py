@@ -184,6 +184,10 @@ class DeployApp(tk.Tk):
         self._load_defaults()
         self._load_saved_config()
 
+        self.title("UCM Observability 一键部署")
+        self.geometry("1080x680")
+        self.minsize(900, 620)
+
         self.log("欢迎使用 UCM Observability 部署工具")
         self.log("流程: 连接执行机 -> 检查环境 -> 准备镜像 -> 生成配置 -> 上传 -> 启动 -> 健康检查")
         if not getattr(sys, "frozen", False) and (paramiko is None or yaml is None):
@@ -194,14 +198,40 @@ class DeployApp(tk.Tk):
     # ------------------------------------------------------------ UI 构建
 
     def _build_ui(self):
+        # 两列布局: 左列 (SSH + 部署配置, 可滚动), 右列 (部署进度 + 日志)
         main = ttk.Frame(self, padding=10)
         main.pack(fill="both", expand=True)
-        main.columnconfigure(0, weight=1)
-        row = 0
+        main.columnconfigure(0, weight=5, minsize=430)
+        main.columnconfigure(1, weight=6, minsize=380)
+        main.rowconfigure(0, weight=1)
+
+        # -- 左列: 滚动容器 (小屏幕下配置区放不下时滚轮滑动)
+        left = ttk.Frame(main)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(0, weight=1)
+        self.canvas = tk.Canvas(left, highlightthickness=0)
+        self.vsb_left = ttk.Scrollbar(left, orient="vertical",
+                                      command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.vsb_left.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.vsb_left.grid(row=0, column=1, sticky="ns")
+        try:
+            self.canvas.configure(bg=ttk.Style().lookup("TFrame", "background")
+                                  or "SystemButtonFace")
+        except Exception:
+            pass
+        inner = ttk.Frame(self.canvas)
+        self._left_inner = inner
+        self._canvas_win = self.canvas.create_window((0, 0), window=inner,
+                                                     anchor="nw")
+        inner.bind("<Configure>", self._on_inner_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.bind_all("<MouseWheel>", self._on_mousewheel)
 
         # -- SSH 连接区
-        conn = ttk.LabelFrame(main, text="SSH 连接 (执行机)", padding=8)
-        conn.grid(row=row, column=0, sticky="ew"); row += 1
+        conn = ttk.LabelFrame(inner, text="SSH 连接 (执行机)", padding=8)
+        conn.pack(fill="x")
         conn.columnconfigure(1, weight=1)
         conn.columnconfigure(3, weight=1)
 
@@ -239,8 +269,8 @@ class DeployApp(tk.Tk):
             row=2, column=3, sticky="e")
 
         # -- 部署配置区
-        cfg = ttk.LabelFrame(main, text="部署配置", padding=8)
-        cfg.grid(row=row, column=0, sticky="ew", pady=(8, 0)); row += 1
+        cfg = ttk.LabelFrame(inner, text="部署配置", padding=8)
+        cfg.pack(fill="x", pady=(8, 0))
         cfg.columnconfigure(1, weight=1)
         cfg.columnconfigure(3, weight=1)
 
@@ -346,18 +376,36 @@ class DeployApp(tk.Tk):
                                          exportselection=False, font=("Consolas", 9))
         self.lst_dashboards.grid(row=12, column=0, columnspan=4, sticky="ew", padx=6, pady=3)
 
+        # -- 右列: 部署进度 + 日志
+        right = ttk.Frame(main)
+        right.grid(row=0, column=1, sticky="nsew")
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(1, weight=1)
+
         # -- 部署进度区
-        progress = ttk.LabelFrame(main, text="部署进度", padding=8)
-        progress.grid(row=row, column=0, sticky="ew", pady=(8, 0)); row += 1
+        progress = ttk.LabelFrame(right, text="部署进度", padding=8)
+        progress.grid(row=0, column=0, sticky="ew")
         progress.columnconfigure(0, weight=1)
         from .steps import StepPanel
         self.step_panel = StepPanel(progress)
         self.step_panel.set_steps(DeployPipeline.STEPS)
         self.step_panel.grid(row=0, column=0, sticky="ew")
 
-        # -- 操作区
+        # -- 日志区
+        log_frame = ttk.LabelFrame(right, text="日志", padding=4)
+        log_frame.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
+        log_frame.columnconfigure(0, weight=1)
+        log_frame.rowconfigure(0, weight=1)
+
+        self.txt_log = scrolledtext.ScrolledText(
+            log_frame, state="disabled", height=12, font=("Consolas", 9), wrap="word")
+        for tag, opts in LOG_TAGS.items():
+            self.txt_log.tag_configure(tag, **opts)
+        self.txt_log.grid(row=0, column=0, sticky="nsew")
+
+        # -- 操作区 (横跨两列)
         actions = ttk.Frame(main)
-        actions.grid(row=row, column=0, sticky="ew", pady=(10, 0)); row += 1
+        actions.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         self.btn_deploy = ttk.Button(actions, text="开始部署", command=self._on_deploy)
         self.btn_deploy.pack(side="left")
         self.btn_cancel = ttk.Button(actions, text="取消", command=self._on_cancel, state="disabled")
@@ -370,25 +418,35 @@ class DeployApp(tk.Tk):
         ttk.Button(actions, text="清空日志", command=self._on_clear_log).pack(side="right")
         ttk.Button(actions, text="导出日志…", command=self._on_export_log).pack(side="right", padx=(8, 0))
 
-        # -- 日志区
-        log_frame = ttk.LabelFrame(main, text="日志", padding=4)
-        log_frame.grid(row=row, column=0, sticky="nsew", pady=(8, 0)); row += 1
-        log_frame.columnconfigure(0, weight=1)
-        log_frame.rowconfigure(0, weight=1)
-        main.rowconfigure(log_frame.grid_info()["row"], weight=1)
-
-        self.txt_log = scrolledtext.ScrolledText(
-            log_frame, state="disabled", height=14, font=("Consolas", 9), wrap="word")
-        for tag, opts in LOG_TAGS.items():
-            self.txt_log.tag_configure(tag, **opts)
-        self.txt_log.grid(row=0, column=0, sticky="nsew")
-
         # -- 状态栏
         self.var_status = tk.StringVar(value="就绪")
         status = ttk.Label(self, textvariable=self.var_status, relief="sunken", anchor="w")
         status.pack(fill="x", side="bottom")
 
     # ------------------------------------------------------------ 基础辅助
+
+    def _on_inner_configure(self, _event):
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def _on_canvas_configure(self, event):
+        # 内层框架随画布等宽, 输入框才能水平拉伸
+        self.canvas.itemconfigure(self._canvas_win, width=event.width)
+
+    def _left_scrollable(self) -> bool:
+        """左列内容是否超出视口 (即需要滚动)."""
+        first, last = self.canvas.yview()
+        return first > 0.0 or last < 1.0
+
+    def _on_mousewheel(self, event):
+        """指针在左列区域且内容可滚动时滚轮滚动左列; 其余区域不干预 (日志区自带滚动)."""
+        if not self._left_scrollable():
+            return
+        canvas = self.canvas
+        x, y = event.x_root, event.y_root
+        if not (canvas.winfo_rootx() <= x <= canvas.winfo_rootx() + canvas.winfo_width()
+                and canvas.winfo_rooty() <= y <= canvas.winfo_rooty() + canvas.winfo_height()):
+            return
+        canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
     def post(self, func, *args):
         """线程安全地在主线程执行."""

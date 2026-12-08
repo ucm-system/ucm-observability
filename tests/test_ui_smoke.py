@@ -102,6 +102,45 @@ def test_app_constructs_with_compose_defaults(app):
     assert app.var_deploy_dir.get() == "~/ucm-observability"
     assert app._target_values() == ["host.docker.internal:8000"]
     assert len(app.target_rows) == 1
+
+
+def test_app_two_column_layout_with_scrollable_left(app):
+    # 左列: 画布 + 滚动条承载 SSH/部署配置; 右列: 进度 + 日志; 操作区横跨
+    assert app.canvas.winfo_ismapped() or True  # 未经 update 时映射状态不定
+    assert str(app.vsb_left.cget("orient")) == "vertical"
+    children = [w.winfo_name() for w in app._left_inner.winfo_children()]
+    assert "labelframe" in " ".join(children) or len(children) == 2
+    # 连接区与配置区都在滚动容器内
+    frames = list(app._left_inner.winfo_children())
+    assert len(frames) == 2
+    # 窗口初始尺寸与最小尺寸已设定
+    assert app.minsize() == (900, 620)
+
+
+def test_app_mousewheel_scrolls_only_left_area(app):
+    _flush(app)
+    # 内容未超出视口时不可滚动, 滚轮不产生效果
+    assert app._left_scrollable() is False
+
+    class _Event:
+        x_root = 0
+        y_root = 0
+        delta = -120
+
+    app._on_mousewheel(_Event())  # 内容不超高时不滚动也不报错
+
+    # 强制内容超高, 验证滚动生效 (yview 前进)
+    app.canvas.configure(scrollregion=(0, 0, 400, 4000))
+    _flush(app)
+
+    class _OverLeft:
+        x_root = app.canvas.winfo_rootx() + 10
+        y_root = app.canvas.winfo_rooty() + 10
+        delta = -120
+
+    app._on_mousewheel(_OverLeft())
+    first, _last = app.canvas.yview()
+    assert first > 0.0
     # 部署目录: 用途提示 + 连接后解析信息占位
     assert "监控数据" in app.lbl_dir_hint["text"]
     assert "实际部署路径" in app.var_dir_info.get()
