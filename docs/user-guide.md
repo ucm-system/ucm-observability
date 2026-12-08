@@ -88,7 +88,7 @@ pythonw deploy_client.pyw     # 或双击 deploy_client.pyw
 | # | 步骤 | 做什么 | 失败时 |
 |---|------|--------|--------|
 | 1 | 连接执行机 | 建立 SSH 连接 | 检查地址/端口/账号密码; 端口是否被防火墙拦截 |
-| 2 | 检查环境 | 检查 docker / compose 版本, 解析部署目录, 检查部署目录磁盘剩余空间, 检查 9090/3000 端口占用 | 未装 docker 需先安装; 端口被占用时可改端口或选择"仍然继续"; 磁盘剩余不足 2GB 时弹窗提示确认 |
+| 2 | 检查环境 | 检查 docker / compose 版本, 解析部署目录, 检查部署目录磁盘剩余空间, 检查部署目录文件系统类型 (NFS 时弹窗警告), 检查 9090/3000 端口占用 | 未装 docker 需先安装; 端口被占用时可改端口或选择"仍然继续"; 磁盘剩余不足 2GB 时弹窗提示确认; **部署目录在 NFS 上时强烈建议改用本地磁盘** (Prometheus 不支持 NFS 存数据, 有损坏风险; Grafana 首次建库可能卡死) |
 | 3 | 准备镜像 | 见 §6 "镜像获取方式" (联网 pull / 离线导入) | 联网: 可重试 pull / 换离线包 / 终止; 离线: 检查是否已选镜像包 |
 | 4 | 生成配置 | 按填写的 vLLM 地址生成 `prometheus.yml`, 按镜像/端口改写 `docker-compose.yaml` (含数据保留上限), 收集内置+自定义面板 | 一般为面板 JSON 无效, 按日志提示修改文件 |
 | 5 | 上传文件 | 把配置/面板/编排文件上传到执行机部署目录 | 检查磁盘空间与目录权限 |
@@ -151,6 +151,12 @@ pythonw deploy_client.pyw     # 或双击 deploy_client.pyw
 
 **Q: 镜像包架构与执行机不一致会怎样?**
 选包时界面会显示包内镜像的架构 (amd64/arm64); 部署前会与执行机 CPU 架构 (`uname -m`) 比对, 不一致时弹窗警告 — 架构不符的镜像通常无法运行 (例如 x86 机器导入 arm64 包)。确认继续也会照常导入, 但建议按执行机架构下载对应包。
+
+**Q: 部署目录在 NFS 上会有什么问题?**
+第 2 步会探测部署目录的文件系统类型 (`stat -f`), 在 NFS 上会弹窗警告并建议改用本地磁盘。原因: Prometheus 官方**不支持 NFS** 存储监控数据 (有数据损坏风险, 日志会告警 `fs_type=NFS_SUPER_MAGIC`); Grafana 首次启动要在数据目录创建 sqlite 数据库, 在 NFS 上可能极慢甚至卡死 (表现为健康检查超时且 Grafana 无任何日志输出)。选择继续也能部署, 但强烈建议把部署目录改到本地盘 (如 `/data/ucm-observability`)。
+
+**Q: `docker compose` 和 `docker-compose` 是一回事吗?**
+是同一个工具的两种发行形态: Docker 插件形式是 `docker compose` (空格), 独立二进制是 `docker-compose` (连字符)。**本工具会自动探测并使用执行机上可用的那种**, 无需关心; 手动在执行机上排障时, 若 `docker compose ps` 报 `'compose' is not a docker command`, 换成 `docker-compose ps` 即可, 或直接用 `docker ps -a` / `docker logs <容器名>` 绕开 compose。
 
 **Q: 健康检查超时 (Grafana 未就绪)?**
 工具会先确认容器都在运行, 再轮询 Grafana `/api/health` (默认最长 300 秒)。超时后日志会区分两种情况:

@@ -332,6 +332,7 @@ class DeployPipeline:
         self._remote_dir = resolve_deploy_dir(self.config.deploy_dir, home)
         self.log("部署目录: %s" % self._remote_dir)
         free_mb = self._check_disk(step)
+        self._check_fs_type(step)
         ports = (self.config.prometheus_port, self.config.grafana_port)
         conflicts = self.docker.port_conflicts(ports)
         if conflicts:
@@ -377,6 +378,33 @@ class DeployPipeline:
                 )
             self.log("用户选择继续 (磁盘剩余 %s)" % format_free_mb(free_mb), "warn")
         return free_mb
+
+    def _check_fs_type(self, step: StepInfo) -> str:
+        """部署目录文件系统检查: NFS 上部署需用户确认 (见下方确认框说明)."""
+        fs_type = self.docker.filesystem_type(self._remote_dir)
+        if not fs_type:
+            self.log("无法识别部署目录文件系统类型, 跳过文件系统检查", "warn")
+            return ""
+        self.log("部署目录文件系统: %s" % fs_type)
+        if fs_type.lower().startswith("nfs"):
+            # Prometheus 官方不支持 NFS 存 TSDB (数据损坏风险); Grafana 首次
+            # 启动的 sqlite 建库在 NFS 上可能极慢甚至锁死 (健康检查超时主因)
+            ok = self.interaction.confirm(
+                "部署目录在 NFS 上",
+                "部署目录 %s 位于 NFS 文件系统 (%s).\n\n"
+                "Prometheus 官方不支持 NFS 存储监控数据 (有数据损坏风险); "
+                "Grafana 首次启动的 sqlite 建库在 NFS 上可能极慢甚至卡死, "
+                "是健康检查超时的常见原因.\n"
+                "建议把部署目录改到本地磁盘 (如 /data/ucm-observability).\n\n"
+                "是否仍要在 NFS 上继续部署?" % (self._remote_dir, fs_type),
+            )
+            if not ok:
+                raise DeployFailed(
+                    "部署目录 %s 在 NFS 文件系统上: 建议改用本地磁盘目录后重新部署"
+                    % self._remote_dir
+                )
+            self.log("用户选择在 NFS 部署目录上继续 (%s)" % fs_type, "warn")
+        return fs_type
 
     def _step_images(self, step: StepInfo) -> str:
         summary = []
@@ -661,11 +689,15 @@ class DeployPipeline:
             # 容器已退出/重启 -> 崩溃, 提示语不同
             ps_again = self.docker.compose_ps(self._remote_dir)
             if self.docker.all_containers_up(ps_again.out):
+                hint = ""
+                if not grafana_logs.out.strip():
+                    hint = (" (Grafana 无任何日志输出, 疑似卡在启动早期 — "
+                            "NFS 上的 sqlite 文件锁可能锁死进程)")
                 raise DeployFailed(
-                    "Grafana 健康检查超时 (%.0fs): 容器均在运行但 Grafana 尚未应答 — "
+                    "Grafana 健康检查超时 (%.0fs): 容器均在运行但 Grafana 尚未应答%s — "
                     "首次启动建库较慢 (NFS/慢磁盘常见), 稍候通常即可就绪, "
                     "可用浏览器访问 Grafana 面板确认; 详见日志"
-                    % self.config.health_timeout
+                    % (self.config.health_timeout, hint)
                 )
             raise DeployFailed(
                 "Grafana 健康检查超时 (%.0fs), 且容器已退出或重启中 "

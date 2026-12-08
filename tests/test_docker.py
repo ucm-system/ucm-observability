@@ -482,6 +482,31 @@ def test_disk_free_mb_handles_multiline_and_garbage():
     assert docker.disk_free_mb("/data") == -1
 
 
+def test_filesystem_type_direct():
+    docker, client = make_docker(handlers={"stat -f": FakeExec(out="ext4\n")})
+    assert docker.filesystem_type("/root/ucm-observability") == "ext4"
+    assert "stat -f -c %T" in client.commands[0]
+
+
+def test_filesystem_type_falls_back_to_existing_ancestor():
+    """目录尚未创建时逐级回退: /data/obs 失败 -> /data 应答 nfs4."""
+    docker, client = make_docker(execs=[
+        FakeExec(code=1, err="stat: cannot statx '/data/obs': No such file"),
+        FakeExec(out="nfs4\n"),
+    ])
+    assert docker.filesystem_type("/data/obs") == "nfs4"
+    assert [c.split("stat -f -c %T ")[-1] for c in client.commands] == [
+        "/data/obs", "/data"]
+
+
+def test_filesystem_type_unavailable_returns_empty():
+    """非 GNU stat (BusyBox): 全部失败 -> 空串, 由上层跳过检查."""
+    docker, client = make_docker(handlers={"stat -f": FakeExec(code=1)})
+    assert docker.filesystem_type("/data/x") == ""
+    # /data/x -> /data -> / 三级都试过
+    assert len(client.commands) == 3
+
+
 # ------------------------------------------------------------ 端口
 
 

@@ -314,7 +314,7 @@ class DockerOps:
         # --force-recreate: compose 配置未变时不会动已有容器; 重新部署必须重建
         # 才能应用新上传的 prometheus.yml (采集目标变更), 并替换仍在崩溃循环的
         # 旧容器 (否则要等 Docker 重启退避约 60s 到点才自愈, 健康检查会误报失败)
-        self.log("执行 docker compose up -d --force-recreate ...")
+        self.log("执行 %s up -d --force-recreate ..." % self.compose_cmd)
         result = self.host.run_stream(
             self._in_dir(remote_dir, "up -d --force-recreate"),
             timeout=900, on_line=on_line,
@@ -407,6 +407,24 @@ class DockerOps:
             return int(parts[3])
         except ValueError:
             return -1
+
+    def filesystem_type(self, path: str) -> str:
+        """查询路径所在文件系统类型 (stat -f -c %T, 如 ext4/xfs/nfs4).
+
+        env 步骤执行时目录可能尚未创建, 失败则逐级回退到最近存在的祖先;
+        无法识别 (无 GNU stat / 全部不存在) 返回空串, 由上层跳过检查.
+        """
+        current = (path or "/").strip() or "/"
+        while current:
+            result = self.host.run("stat -f -c %T " + shlex.quote(current))
+            if result.code == 0 and result.out.strip():
+                return result.out.strip().splitlines()[0]
+            # 目录尚未创建时逐级回退到最近存在的祖先 ("/data/x" -> "/data" -> "/")
+            parent = current.rsplit("/", 1)[0] or "/"
+            if parent == current:
+                break
+            current = parent
+        return ""
 
     # ------------------------------------------------------------ 端口
 
