@@ -26,7 +26,7 @@ from ..resources import (DASHBOARDS_DIR, DATASOURCE_YML, PROVIDER_YML,
                          load_compose_template, load_prometheus_template)
 from .dashboards import collect_dashboards, write_dashboards
 from .docker import (DockerError, DockerOps, excerpt, normalize_image,
-                     peek_tar)
+                     peek_tar, same_image_id, short_image_id)
 
 TARGET_RE = re.compile(r"^(\[[0-9a-fA-F:]+\]|[\w.-]+):(\d+)$")
 
@@ -472,15 +472,25 @@ class DeployPipeline:
         # 执行机镜像模式: 只认执行机上已有的镜像, 绝不 pull / 导入
         if self.config.host_mode:
             return self._use_host_image(step, svc, image)
-        if self.docker.image_exists(image):
-            self._progress(step, "[%s] 镜像已存在, 跳过下载" % svc)
-            self._check_image_arch(step, svc, image)
-            return image
 
         preselected = self.config.offline_tars.get(svc)
         if preselected and not os.path.isfile(preselected):
             self.log("[%s] 预选镜像包已不存在, 忽略: %s" % (svc, preselected), "warn")
             preselected = None
+
+        if self.docker.image_exists(image):
+            if not preselected:
+                # 未提供镜像包: 执行机上已有同名镜像即可复用
+                self._progress(step, "[%s] 镜像已存在, 跳过下载" % svc)
+                self._check_image_arch(step, svc, image)
+                return image
+            # 提供了镜像包: 同名镜像内容未必相同 (旧构建/坏镜像/同名异包),
+            # 必须比对镜像 ID — 只有内容一致才复用, 否则重新导入覆盖标签,
+            # 不然旧镜像顶着同名标签继续被 compose 使用, 用户传的包形同虚设
+            if self._check_tar_matches_host(step, svc, image, preselected):
+                self._check_image_arch(step, svc, image)
+                return image
+            # 不一致 / 无法比对: 落到下方离线/预选分支, 按镜像包重新导入
 
         # 离线模式: 只用本地镜像包, 绝不 docker pull
         if self.config.offline_mode:
@@ -527,6 +537,39 @@ class DeployPipeline:
         raise DeployFailed(
             "镜像准备失败: %s (已尝试 %d 次仍无法获取)" % (image, MAX_IMAGE_ATTEMPTS)
         )
+
+    def _check_tar_matches_host(self, step: StepInfo, svc: str, image: str,
+                                local_tar: str) -> bool:
+        """执行机上已有同名镜像时, 比对镜像包内容 (镜像 ID).
+
+        - 一致 -> True: 直接复用执行机镜像 (日志明确告知, 不再上传导入);
+        - 不一致 -> False: 日志说明差异, 按镜像包重新导入 (load 会把同名
+          标签指向包内镜像, 旧镜像变为悬空 <none>);
+        - 无法比对 (包无 ID / inspect 失败) -> False: 保守按包导入 —
+          用户既然指定了包, 拿不到证据就不应沿用执行机上的旧镜像.
+        """
+        try:
+            info = peek_tar(local_tar)
+        except DockerError:
+            return False   # 无效包: 交给 _load_tar 的预检给出完整报错
+        host_id = self.docker.image_id(image)
+        if same_image_id(host_id, info.image_id):
+            message = ("[%s] 执行机已有镜像与镜像包内容一致 (ID %s), "
+                       "直接使用执行机已有镜像, 跳过导入"
+                       % (svc, short_image_id(host_id)))
+            self._progress(step, message)
+            self.log(message, "ok")
+            return True
+        if host_id is None or info.image_id is None:
+            self.log("[%s] 无法比对执行机镜像与镜像包 (执行机 ID: %s, 镜像包 ID: %s), "
+                     "按镜像包重新导入"
+                     % (svc, host_id or "未知", info.image_id or "未知"), "warn")
+        else:
+            self.log("[%s] 执行机已有镜像 %s 与镜像包不一致 (执行机 %s, 镜像包 %s), "
+                     "将重新导入镜像包覆盖同名标签"
+                     % (svc, image, short_image_id(host_id),
+                        short_image_id(info.image_id)), "warn")
+        return False
 
     def _use_host_image(self, step: StepInfo, svc: str, image: str) -> str:
         """执行机镜像模式: 校验镜像在执行机上且用途匹配后直接使用.
