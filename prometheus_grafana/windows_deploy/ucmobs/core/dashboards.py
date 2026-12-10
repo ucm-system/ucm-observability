@@ -117,7 +117,10 @@ def collect_dashboards(builtin_dir: str, custom_paths: Optional[List[str]] = Non
         if item.uid:
             by_uid[item.uid] = item
 
-    if builtin_dir and os.path.isdir(builtin_dir):
+    if builtin_dir is None:
+        # 显式不收集内置面板 (增量更新场景: 只上传用户新增的面板)
+        pass
+    elif os.path.isdir(builtin_dir):
         for name in sorted(os.listdir(builtin_dir)):
             if name.lower().endswith(".json"):
                 _add(os.path.join(builtin_dir, name), "builtin")

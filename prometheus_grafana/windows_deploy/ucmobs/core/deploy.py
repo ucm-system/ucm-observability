@@ -111,6 +111,38 @@ def format_free_mb(free_mb: int) -> str:
     return "%dMB" % free_mb
 
 
+def _prometheus_config_text(targets: List[str]) -> str:
+    """按目标列表生成 prometheus.yml 文本 (部署与增量更新共用)."""
+    data = load_prometheus_template()
+    scrape_configs = []
+    for index, target in enumerate(targets, start=1):
+        job_name = "vllm" if index == 1 else "vllm-%d" % index
+        scrape_configs.append({
+            "job_name": job_name,
+            "static_configs": [{"targets": [target]}],
+        })
+    data["scrape_configs"] = scrape_configs
+    return yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+
+
+def _targets_from_prometheus_config(data) -> List[str]:
+    """从 prometheus.yml 数据结构提取全部 static_configs 目标 (保序去重).
+
+    增量更新时用于读回执行机上的现有采集目标, 与新目标合并。
+    """
+    targets: List[str] = []
+    for job in (data or {}).get("scrape_configs") or []:
+        if not isinstance(job, dict):
+            continue
+        for static in job.get("static_configs") or []:
+            if not isinstance(static, dict):
+                continue
+            for target in static.get("targets") or []:
+                if target and target not in targets:
+                    targets.append(str(target))
+    return targets
+
+
 # ---------------------------------------------------------------- 数据结构
 
 
@@ -773,17 +805,9 @@ class DeployPipeline:
             json.dump(info, fh, ensure_ascii=False, indent=2)
 
     def _stage_prometheus(self):
-        data = load_prometheus_template()
-        scrape_configs = []
-        for index, target in enumerate(self.config.vllm_targets, start=1):
-            job_name = "vllm" if index == 1 else "vllm-%d" % index
-            scrape_configs.append({
-                "job_name": job_name,
-                "static_configs": [{"targets": [target]}],
-            })
-        data["scrape_configs"] = scrape_configs
-        with open(os.path.join(self._staging, "prometheus.yml"), "w", encoding="utf-8") as fh:
-            yaml.safe_dump(data, fh, sort_keys=False, allow_unicode=True)
+        with open(os.path.join(self._staging, "prometheus.yml"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(_prometheus_config_text(self.config.vllm_targets))
 
     def _stage_compose(self):
         compose = load_compose_template()
@@ -988,6 +1012,286 @@ class UninstallFlow:
             self.docker.remove_dir(self.remote_dir)
             return "已删除部署目录(含数据): %s" % self.remote_dir
         return "已保留部署目录与数据: %s" % self.remote_dir
+
+
+# ---------------------------------------------------------------- 增量更新
+
+
+class UpdateFlow:
+    """在已有部署上增量更新: 追加 vLLM 采集目标 + 上传自定义面板.
+
+    与重新部署的区别: 不动镜像与容器编排 — 面板直接上传到部署目录的
+    dashboards/, Grafana 文件 provider 周期扫描 (默认 10s) 自动加载;
+    采集目标有变化时重写 prometheus.yml 并按 compose 服务名重启
+    prometheus 容器 (历史数据在 prom-data 卷, 不丢失)。适合给已在
+    运行的监控栈加新服务 / 新面板, 不影响已有数据与面板。
+    """
+
+    STEPS = [
+        ("connect", "连接执行机"),
+        ("check", "检查现有部署"),
+        ("targets", "合并采集目标"),
+        ("dashboards", "上传面板"),
+        ("apply", "应用配置"),
+    ]
+
+    def __init__(self, remote, docker, config: DeployConfig, events,
+                 cancel: Optional[Callable[[], bool]] = None):
+        self.remote = remote
+        self.docker = docker
+        self.config = config
+        self.events = events
+        self._cancel = cancel or (lambda: False)
+        self._remote_dir = ""
+        self._existing_targets: List[str] = []
+        self._merged_targets: List[str] = []
+        self._marker: Optional[dict] = None
+        self._ports: Dict[str, int] = {}
+
+    # ------------------------------------------------------------ 编排
+
+    def run(self) -> DeployResult:
+        try:
+            self._validate()
+        except DeployFailed as exc:
+            return DeployResult(ok=False, message="更新失败: %s" % exc)
+        failure: Optional[Exception] = None
+        cancelled = False
+        for index, (key, title) in enumerate(self.STEPS, start=1):
+            step = StepInfo(key, title, index, len(self.STEPS))
+            if failure is not None:
+                self.events.on_step_end(step, "skip", "已跳过")
+                continue
+            self.events.on_log("==== %s ====" % step.label())
+            self.events.on_step_start(step)
+            try:
+                message = getattr(self, "_step_" + key)(step) or ""
+                self.events.on_step_end(step, "ok", message)
+            except DeployCancelled as exc:
+                cancelled = True
+                failure = exc
+                self.events.on_step_end(step, "error", str(exc))
+                self.events.on_log("已取消: %s" % exc, "warn")
+            except Exception as exc:  # noqa: BLE001
+                failure = exc
+                self.events.on_step_end(step, "error", str(exc))
+                self.events.on_log("更新失败: %s" % exc, "error")
+        if failure is None:
+            result = DeployResult(ok=True)
+            result.remote_dir = self._remote_dir
+            # 端口以部署为准 (旧部署无标记时从远端 compose 解析), 不采信界面输入
+            grafana_port = self._ports.get("grafana") or self.config.grafana_port
+            prom_port = self._ports.get("prometheus") or self.config.prometheus_port
+            result.grafana_url = "http://%s:%d" % (self.config.host, grafana_port)
+            result.prometheus_url = "http://%s:%d" % (self.config.host, prom_port)
+            return result
+        if cancelled:
+            return DeployResult(ok=False, message="更新已取消")
+        return DeployResult(ok=False, message="更新失败: %s" % failure)
+
+    def _log(self, message: str, level: str = "info"):
+        self.events.on_log(message, level)
+
+    def _progress(self, step: StepInfo, message: str):
+        self.events.on_progress(step, message)
+
+    def _check_cancel(self):
+        if self._cancel():
+            raise DeployCancelled("用户请求取消")
+
+    # ------------------------------------------------------------ 校验
+
+    def _validate(self):
+        config = self.config
+        if not config.host.strip():
+            raise DeployFailed("请填写执行机地址")
+        if not (1 <= int(config.port) <= 65535):
+            raise DeployFailed("SSH 端口无效: %s" % config.port)
+        if not config.username.strip():
+            raise DeployFailed("请填写 SSH 用户名")
+        if not (config.deploy_dir or "").strip():
+            raise DeployFailed("请填写部署目录")
+        # 追加目标可为空 (仅上传面板), 但填了的必须合法
+        for target in config.vllm_targets:
+            if not TARGET_RE.match(target):
+                raise DeployFailed(
+                    "vLLM 服务地址格式不正确: %s (推荐 ip:port)" % target)
+        if not config.vllm_targets and not config.custom_dashboards:
+            raise DeployFailed("请先填写要追加的 vLLM 服务地址, 或添加自定义面板文件")
+
+    # ------------------------------------------------------------ 步骤
+
+    def _step_connect(self, step: StepInfo) -> str:
+        self._check_cancel()
+        config = self.config
+        if self.remote.is_connected():
+            self._log("SSH 已连接, 复用现有连接 (%s@%s)"
+                      % (config.username, config.host))
+            return "SSH 已连接"
+        self._progress(step, "正在连接 %s@%s:%s ..."
+                       % (config.username, config.host, config.port))
+        try:
+            self.remote.connect(config.host, int(config.port),
+                                config.username, config.password)
+        except Exception as exc:  # noqa: BLE001 - 网络错误统一处理
+            raise DeployFailed(
+                "SSH 连接失败: %s (请检查地址/端口/账号密码)" % exc)
+        self._progress(step, "SSH 连接成功")
+        return "SSH 连接成功"
+
+    def _step_check(self, step: StepInfo) -> str:
+        self._check_cancel()
+        home = self.docker.home_dir()
+        self._remote_dir = resolve_deploy_dir(self.config.deploy_dir, home)
+        self._progress(step, "部署目录: %s" % self._remote_dir)
+        # 增量更新的前提: 该目录确有本工具形态的部署 (compose + prometheus.yml)
+        compose = self.docker.host.run(
+            "cat %s" % shlex.quote(self._remote_dir + "/docker-compose.yaml"))
+        if compose.code != 0 or not (compose.out or "").strip():
+            raise DeployFailed(
+                "目录 %s 不是已部署的监控栈 (缺少 docker-compose.yaml)。\n"
+                "请核对部署目录, 或用 \"查看已部署…\" 把已有部署的目录载入界面"
+                % self._remote_dir)
+        prom = self.docker.host.run(
+            "cat %s" % shlex.quote(self._remote_dir + "/prometheus.yml"))
+        if prom.code != 0 or not (prom.out or "").strip():
+            raise DeployFailed(
+                "目录 %s 缺少 prometheus.yml, 无法合并采集目标" % self._remote_dir)
+        try:
+            self._existing_targets = _targets_from_prometheus_config(
+                yaml.safe_load(prom.out))
+        except yaml.YAMLError as exc:
+            raise DeployFailed("解析远端 prometheus.yml 失败: %s" % exc)
+        self._marker = self.docker.read_deploy_marker(self._remote_dir)
+        if self._marker:
+            ports = self._marker.get("ports") or {}
+            self._ports = {k: int(v) for k, v in ports.items() if v}
+        self._log("现有采集目标 %d 个: %s"
+                  % (len(self._existing_targets),
+                     ", ".join(self._existing_targets) or "(无)"))
+        return "部署目录有效"
+
+    def _step_targets(self, step: StepInfo) -> str:
+        self._check_cancel()
+        merged = list(self._existing_targets)
+        added = []
+        for target in self.config.vllm_targets:
+            if target in merged:
+                self._log("采集目标已存在, 跳过: %s" % target, "warn")
+                continue
+            merged.append(target)
+            added.append(target)
+        self._merged_targets = merged
+        if not added:
+            self._log("无新增采集目标 (prometheus.yml 保持不变)")
+            return "无新增采集目标"
+        self._log("新增采集目标 %d 个: %s" % (len(added), ", ".join(added)), "ok")
+        return "新增 %d 个目标" % len(added)
+
+    def _step_dashboards(self, step: StepInfo) -> str:
+        self._check_cancel()
+        if not self.config.custom_dashboards:
+            self._log("无自定义面板上传")
+            return "无面板上传"
+        items = collect_dashboards(
+            None, self.config.custom_dashboards,
+            log=lambda message, level="info": self._log(message, level))
+        self._log("待上传面板 %d 个: %s"
+                  % (len(items), ", ".join(item.title for item in items)))
+        self.docker.make_dirs(self._remote_dir + "/dashboards")
+        staging = tempfile.mkdtemp(prefix="ucmobs_update_")
+        try:
+            names = write_dashboards(items, staging)
+            for index, name in enumerate(names, start=1):
+                self._progress(step, "上传面板 %s (%d/%d) ..."
+                               % (name, index, len(names)))
+                self.remote.upload_file(
+                    os.path.join(staging, name),
+                    "%s/dashboards/%s" % (self._remote_dir, name))
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        self._log("面板已上传, Grafana 将在 ~10 秒内自动加载 (无需重启)", "ok")
+        return "已上传 %d 个面板" % len(items)
+
+    def _step_apply(self, step: StepInfo) -> str:
+        self._check_cancel()
+        if len(self._merged_targets) != len(self._existing_targets):
+            self._progress(step, "重写 prometheus.yml (%d 个采集目标) ..."
+                           % len(self._merged_targets))
+            staging = tempfile.mkdtemp(prefix="ucmobs_update_")
+            try:
+                local = os.path.join(staging, "prometheus.yml")
+                with open(local, "w", encoding="utf-8") as fh:
+                    fh.write(_prometheus_config_text(self._merged_targets))
+                self.remote.upload_file(
+                    local, "%s/prometheus.yml" % self._remote_dir)
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
+            self._progress(step, "重启 prometheus 容器以应用新目标 ...")
+            self.docker.ensure_compose()
+            result = self.docker.compose_restart(
+                self._remote_dir, "prometheus",
+                on_line=lambda line: self._progress(step, line))
+            if result.code != 0:
+                raise DeployFailed("重启 prometheus 失败: %s"
+                                   % excerpt(result.combined))
+            self._log("prometheus 已重启, 新采集目标已生效 (历史数据保留)", "ok")
+        else:
+            self._log("采集目标无变化, 未重启 prometheus")
+        marker = self._refresh_marker()
+        if marker and marker.get("ports"):
+            self._ports = dict(marker["ports"])
+        return "更新完成"
+
+    def _refresh_marker(self) -> Optional[dict]:
+        """把合并后的采集目标写回部署标记文件 (查看已部署 显示最新状态).
+
+        无标记的旧部署: 从远端 docker-compose.yaml 解析镜像/容器名/端口
+        补建标记 (之后探测/卸载/再次更新都有据可查); 解析失败仅告警跳过。
+        """
+        marker = dict(self._marker) if self._marker else self._build_marker_from_compose()
+        if marker is None:
+            self._log("未能更新部署标记文件 (读取现有部署信息失败), 跳过", "warn")
+            return None
+        marker["schema"] = "ucmobs-deploy/1"
+        marker["vllm_targets"] = list(self._merged_targets)
+        marker["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        staging = tempfile.mkdtemp(prefix="ucmobs_update_")
+        try:
+            local = os.path.join(staging, DEPLOYMENT_MARKER)
+            with open(local, "w", encoding="utf-8") as fh:
+                json.dump(marker, fh, ensure_ascii=False, indent=2)
+            self.remote.upload_file(
+                local, "%s/%s" % (self._remote_dir, DEPLOYMENT_MARKER))
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        return marker
+
+    def _build_marker_from_compose(self) -> Optional[dict]:
+        """旧部署 (无标记文件): 从远端 compose 提取部署信息补建标记."""
+        result = self.docker.host.run(
+            "cat %s" % shlex.quote(self._remote_dir + "/docker-compose.yaml"))
+        try:
+            compose = yaml.safe_load(result.out or "")
+        except yaml.YAMLError:
+            return None
+        services = (compose or {}).get("services") or {}
+        info: dict = {"tool_version": __version__,
+                     "host": self.config.host,
+                     "remote_dir": self._remote_dir,
+                     "images": {}, "containers": {}, "ports": {}}
+        for svc, service in services.items():
+            if not isinstance(service, dict):
+                continue
+            if service.get("image"):
+                info["images"][svc] = service["image"]
+            if service.get("container_name"):
+                info["containers"][svc] = service["container_name"]
+            for mapping in service.get("ports") or []:
+                match = re.match(r"(\d+):", str(mapping))
+                if match:
+                    info["ports"][svc] = int(match.group(1))
+        return info
 
 
 def _mb(num_bytes: float) -> str:

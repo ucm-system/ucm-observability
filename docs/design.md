@@ -151,6 +151,9 @@ class DockerOps:
     def compose_ps(self, remote_dir) -> CommandResult
     def compose_down(self, remote_dir) -> CommandResult
     def compose_logs(self, remote_dir, tail=200) -> CommandResult
+    def compose_restart(self, remote_dir, service, on_line=None) -> CommandResult
+        # 重启单个 compose 服务 (按服务名, 与容器名无关) — 增量更新采集
+        # 目标后应用新 prometheus.yml; 历史数据在 prom-data 卷不丢
     def listening_ports(self) -> set[int]          # ss/netstat 解析
     def published_ports(self, own_dir=None) -> set[int]
         # docker ps 端口解析; own_dir 指定时 --filter label=
@@ -193,6 +196,7 @@ def load_dashboard_file(path) -> dict
 def validate_dashboard_file(path) -> (ok, title, error)
 def collect_dashboards(builtin_dir, custom_paths, log=None) -> list[DashboardFile]
     # DashboardFile(filename, title, source, data); 同名冲突自动加后缀
+    # builtin_dir=None: 显式不收集内置面板 (增量更新只上传用户新增面板)
 def write_dashboards(items, target_dir) -> list[str]   # 返回写出的文件名
 ```
 
@@ -241,6 +245,44 @@ class DeployPipeline:
     ]
     def __init__(self, remote, docker, config, interaction, events, cancel=None)
     def run(self) -> DeployResult     # 单线程同步执行; UI 在工作线程调用
+
+# 模块级帮助函数 (部署与增量更新共用)
+def _prometheus_config_text(targets) -> str
+    # 按目标列表生成 prometheus.yml 文本 (job: vllm, vllm-2, ...)
+def _targets_from_prometheus_config(data) -> list[str]
+    # 从 prometheus.yml 数据结构提取全部 static_configs 目标 (保序去重)
+    # — 增量更新读回执行机现有采集目标用
+
+class UninstallFlow:
+    STEPS = [("stop", "停止服务"), ("clean", "清理文件")]
+    def __init__(self, docker, remote_dir, events, remove_data=False, cancel=None)
+    def run(self) -> bool             # compose down + 按需删目录
+
+class UpdateFlow:
+    """在已有部署上增量更新: 追加 vLLM 采集目标 + 上传自定义面板.
+
+    不动镜像与容器编排 (与重新部署的区别):
+    - 面板上传到部署目录 dashboards/, Grafana 文件 provider 周期扫描
+      (默认 10s) 自动加载, 无需重启;
+    - 采集目标有变化时重写 prometheus.yml (现有关联读回合并, 保序去重)
+      并按 compose 服务名重启 prometheus 容器 — 历史数据在 prom-data
+      持久化卷, 重启不丢;
+    - 部署标记文件同步刷新 (旧部署无标记时从远端 compose 解析补建).
+    """
+    STEPS = [
+        ("connect", "连接执行机"), ("check", "检查现有部署"),
+        ("targets", "合并采集目标"), ("dashboards", "上传面板"),
+        ("apply", "应用配置"),
+    ]
+    def __init__(self, remote, docker, config, events, cancel=None)
+    def run(self) -> DeployResult     # 校验失败/失败均返回结果对象, 不抛异常
+        # check: 部署目录须确有部署 (cat docker-compose.yaml/prometheus.yml),
+        #        读回现有目标 + 标记文件; 无部署明确报错 (不误当新目录)
+        # targets: 新目标并入现有 (已存在的跳过并告警; 无新增则后续不动 prometheus)
+        # dashboards: collect_dashboards(None, custom) 只收集新增面板并上传
+        # apply: 目标有变化才重写 prometheus.yml + compose restart prometheus;
+        #        标记文件刷新 (vllm_targets/updated_at; 旧部署从 compose 补建)
+        # 结果 URL 的端口以部署为准 (标记/远端 compose), 不采信界面输入
 ```
 
 ### 4.5 镜像获取策略 (步骤 3 内部,逐服务)
@@ -315,7 +357,8 @@ image_mode == "host" (执行机镜像模式)?
 - **执行机镜像选择 (`ui/browse.py` HostImagePicker)**: `_on_pick_host_image` 后台连接 (复用 `_ensure_connection`) + `docker images --format` 列表 (过滤 `<none>`, 排序) → 主线程 Toplevel 模态列表 (双击=确定); 确定时 SSH 读所选镜像 `image_kind` (entrypoint/cmd 关键字) + `image_arch`: 用途与服务不匹配 → 状态栏拒绝并保留对话框; 识别不出/inspect 失败 → askyesno 由用户决定; 通过则 on_choose(镜像名, 用途, 架构) 回填镜像名输入框并记日志; 执行机无镜像时提示而不开空对话框;
 - **远端目录浏览器 (`ui/browse.py`)**: Toplevel 模态对话框 — 子目录列表(双击/回车进入, `return "break"` 阻止事件冒泡)、路径栏跳转(`~`/相对路径基于 home 解析并 normpath, 失败提示并还原)、上级、新建文件夹(`mkdir -p`, 拒绝含 `/`、`.`/`..`、`-` 开头的名字); 初始目录不存在时逐级回退到可列出的祖先; 确定回调返回绝对路径, 取消不改状态;
 - **步骤面板**: 8 行步骤,状态图标 `○ 待执行 / ● 进行中 / ✓ 完成 / ✗ 失败 / − 跳过`,当前步骤行显示实时详情文本;底部总进度条;
-- **操作区**: `开始部署`、`卸载…`、`查看已部署…`、`打开 Grafana 面板`(部署成功后启用,`webbrowser.open`)、`清空日志`、`导出日志`;成功后同时自动打开浏览器并记录日志;
+- **操作区**: `开始部署`、`取消`、`打开 Grafana 面板`(部署/更新成功后启用,`webbrowser.open`)、`增量更新…`、`卸载…`、`查看已部署…`、`清空日志`、`导出日志`;成功后同时自动打开浏览器并记录日志;
+- **增量更新 (`_on_update`/`_worker_update`)**: 在已有部署上追加 vLLM 目标 + 上传自定义面板, 不重建容器 — 界面上的 vLLM 地址行填**要追加**的地址 (与已有部署中的目标合并, 已存在的跳过), 自定义面板列表选**要新增**的 JSON; 部署目录须是已部署的目录 (可用 `查看已部署…` 载入); 确认弹窗列出追加内容后启动 `UpdateFlow` (5 步: 连接/检查现有部署/合并目标/上传面板/应用配置); 预填的默认目标行 (host.docker.internal:8000) 与末行留空不算要追加的内容; busy 期间按钮禁用;
 - **日志区**: 彩色级别标签(`[信息]/[成功]/[警告]/[错误]`),步骤头行 `==== 步骤 3/8: 准备镜像 ====`;
 - **已部署服务探测 (`ui/browse.py` DeploymentsDialog)**: `查看已部署…` 后台连接 (复用 `_ensure_connection`) + `DockerOps.find_deployments`(**只查 compose 容器 (label 过滤), working_dir 标签定位目录; 凭标记文件识别自定义容器名的部署, 旧部署凭内置默认容器名; 他人 compose 项目不列出**; 界面当前配置目录作为 extra_dirs 探查残留) → 主线程 Toplevel 对话框: 按目录列出部署 (含运行状态摘要), 选中显示详情 (容器/镜像/状态 + 标记文件的部署信息); `卸载此部署…` 走 `_confirm_and_uninstall(探测到的目录)` — **不依赖界面输入框的目录**; `目录载入到界面` 回填部署目录输入框并刷新磁盘信息; 目录未知 (容器缺 compose 标签) 的条目按钮禁用; 执行机上无部署时提示而不开空对话框; 探测/连接失败弹窗指引核对凭据;
 - **线程模型**: 部署/卸载/连接测试/探测在 `threading.Thread` 执行;所有 UI 更新经 `after(0, ...)`;**状态栏只经单层 after 写入** — `set_status` 内部即 post(`var_status.set`), 各 worker 直接调用它; `UiEvents` 早期版本 post(`app.set_status`) 双层排队, 步骤文案的二级入队会晚于 worker 收尾 `set_status("部署成功"/"卸载完成")` 的一级入队, 把最终状态盖回步骤文案 (FIFO 按入队而非发起时间), 已修正;工作线程弹窗用事件同步(与 main 分支既有模式一致)。

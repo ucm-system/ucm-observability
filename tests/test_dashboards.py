@@ -120,6 +120,17 @@ def test_collect_missing_builtin_dir_warns(tmp_path):
     assert any("内置面板目录不存在" in m for m, _l in logs)
 
 
+def test_collect_custom_only_when_builtin_dir_is_none(tmp_path):
+    """builtin_dir=None (增量更新场景): 只收集自定义面板, 不告警缺目录."""
+    custom = _write_json(tmp_path / "my.json", VALID_DASHBOARD)
+    logs = []
+    items = collect_dashboards(None, [custom],
+                               log=lambda m, l="info": logs.append((m, l)))
+    assert [item.filename for item in items] == ["my.json"]
+    assert items[0].source == custom
+    assert not any("内置面板目录不存在" in m for m, _l in logs)
+
+
 def test_collect_custom_appended(tmp_path):
     custom = _write_json(tmp_path / "my.json", VALID_DASHBOARD)
     items = collect_dashboards(BUILTIN_DIR, [custom])
