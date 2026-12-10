@@ -232,6 +232,44 @@ class DockerOps:
         _os, _sep, arch = platform.partition("/")
         return normalize_arch(arch.strip())
 
+    def list_images(self) -> list:
+        """执行机本地镜像列表 (repository:tag 形式, 跳过 <none> 悬空镜像)."""
+        result = self.host.run("docker images --format '{{.Repository}}:{{.Tag}}'")
+        if result.code != 0:
+            raise DockerError(
+                "无法列出执行机镜像 (%s)" % excerpt(result.combined))
+        names = []
+        for line in (result.out or "").splitlines():
+            name = line.strip()
+            if name and "<none>" not in name:
+                names.append(name)
+        return sorted(names)
+
+    def image_kind(self, image: str) -> Optional[str]:
+        """判断镜像用途: "prometheus" / "grafana" / "unknown"; inspect 失败返回 None.
+
+        依据镜像 entrypoint + cmd 中的关键字 (官方镜像与再打标签镜像均适用):
+        prom/prometheus 的 entrypoint 为 /bin/prometheus;
+        grafana/grafana 的 cmd 含 /usr/share/grafana/bin/grafana.
+        自建镜像识别不出时返回 "unknown", 由上层决定拒绝或确认.
+        """
+        image = normalize_image(image)
+        if not image:
+            return None
+        result = self.host.run(
+            "docker image inspect --format "
+            "'{{.Config.Entrypoint}} {{.Config.Cmd}}' %s" % shlex.quote(image))
+        if result.code != 0 or not result.out.strip():
+            return None
+        text = result.out.lower()
+        has_prom = "prometheus" in text
+        has_graf = "grafana" in text
+        if has_prom and not has_graf:
+            return "prometheus"
+        if has_graf and not has_prom:
+            return "grafana"
+        return "unknown"
+
     def image_id(self, image: str) -> Optional[str]:
         image = normalize_image(image)
         if not image:

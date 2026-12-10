@@ -136,6 +136,46 @@ def test_image_id_none_when_absent():
     assert docker.image_id("grafana/grafana") is None
 
 
+def test_list_images_sorted_and_skips_dangling():
+    docker, client = make_docker(handlers={
+        "docker images": FakeExec(out="redis:7\n<none>:<none>\n"
+                                     "grafana/grafana:11.6.0\n"
+                                     "prom/prometheus:v3.13.0\n")})
+    assert docker.list_images() == ["grafana/grafana:11.6.0",
+                                    "prom/prometheus:v3.13.0", "redis:7"]
+    assert "docker images --format" in client.commands[0]
+
+
+def test_list_images_error_raises():
+    docker, _ = make_docker(handlers={
+        "docker images": FakeExec(code=1, err="docker daemon down")})
+    with pytest.raises(DockerError, match="无法列出执行机镜像"):
+        docker.list_images()
+
+
+def test_image_kind_by_entrypoint_cmd_keywords():
+    """用途识别依据 entrypoint/cmd 关键字 (重打标签的自建镜像同样可识别)."""
+    cases = [
+        ("[/bin/prometheus] []\n", "prometheus"),
+        ("[] [/usr/share/grafana/bin/grafana server]\n", "grafana"),
+        ("[/bin/prometheus] [--web.external-url=/grafana]\n", "unknown"),
+        ("[/app/server] []\n", "unknown"),
+    ]
+    for output, expected in cases:
+        docker, _ = make_docker(
+            handlers={"Config.Entrypoint": FakeExec(out=output)})
+        assert docker.image_kind("myrepo/renamed:latest") == expected, output
+
+
+def test_image_kind_inspect_failure_returns_none():
+    docker, _ = make_docker(
+        handlers={"docker image inspect": FakeExec(code=1, err="No such image")})
+    assert docker.image_kind("x") is None
+    docker, _ = make_docker(
+        handlers={"docker image inspect": FakeExec(out="")})
+    assert docker.image_kind("x") is None
+
+
 def test_pull_image_success_streams_lines():
     docker, client = make_docker(handlers={
         "docker pull": FakeExec(out="Pulling from library/prometheus\nStatus: Downloaded\n", code=0)

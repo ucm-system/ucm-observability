@@ -118,9 +118,28 @@ class DeployConfig:
     vllm_targets: List[str] = field(default_factory=list)
     deploy_dir: str = "~/ucm-observability"
     custom_dashboards: List[str] = field(default_factory=list)
-    offline_mode: bool = False
+    # 镜像获取方式三选一: online=联网 docker pull / offline=上传本地镜像包 / host=用执行机已有镜像
+    image_mode: str = "online"
     offline_tars: Dict[str, str] = field(default_factory=dict)
     health_timeout: float = 300.0
+
+    def __post_init__(self):
+        # 兼容旧布尔写法 (旧配置文件/旧调用方传 offline_mode 布尔)
+        if isinstance(self.image_mode, bool):
+            self.image_mode = "offline" if self.image_mode else "online"
+        elif self.image_mode not in ("online", "offline", "host"):
+            raise ValueError(
+                "未知的镜像获取方式: %r (应为 online/offline/host)" % (self.image_mode,))
+
+    @property
+    def offline_mode(self) -> bool:
+        """是否离线模式 (向后兼容的只读视图)."""
+        return self.image_mode == "offline"
+
+    @property
+    def host_mode(self) -> bool:
+        """是否执行机镜像模式 (直接使用执行机上已有镜像, 不 pull 不导入)."""
+        return self.image_mode == "host"
 
 
 @dataclass
@@ -450,6 +469,9 @@ class DeployPipeline:
     def _ensure_image(self, step: StepInfo, svc: str) -> str:
         image = self._images[svc]
         self._progress(step, "[%s] 检查镜像 %s ..." % (svc, image))
+        # 执行机镜像模式: 只认执行机上已有的镜像, 绝不 pull / 导入
+        if self.config.host_mode:
+            return self._use_host_image(step, svc, image)
         if self.docker.image_exists(image):
             self._progress(step, "[%s] 镜像已存在, 跳过下载" % svc)
             self._check_image_arch(step, svc, image)
@@ -505,6 +527,48 @@ class DeployPipeline:
         raise DeployFailed(
             "镜像准备失败: %s (已尝试 %d 次仍无法获取)" % (image, MAX_IMAGE_ATTEMPTS)
         )
+
+    def _use_host_image(self, step: StepInfo, svc: str, image: str) -> str:
+        """执行机镜像模式: 校验镜像在执行机上且用途匹配后直接使用.
+
+        该模式面向"执行机上已手动拉好/导入镜像"的场景 (如离线机房先在
+        执行机 docker load 过): UI 端从 docker images 列表选择镜像名并即时
+        校验用途; 这里在部署时再校验一遍, 防止手输镜像名或镜像被删后
+        静默走向 pull (与用户"用本机镜像"的意图相悖).
+        """
+        if not self.docker.image_exists(image):
+            raise DeployFailed(
+                "执行机镜像模式下, 服务 [%s] 的镜像 %s 不在执行机上: "
+                "请点 \"选择执行机镜像…\" 从执行机已有镜像中选取, "
+                "或切换为联网/离线模式" % (svc, image))
+        self._check_image_kind(step, svc, image)
+        self._check_image_arch(step, svc, image)
+        self.log("[%s] 使用执行机已有镜像: %s" % (svc, image))
+        return image
+
+    def _check_image_kind(self, step: StepInfo, svc: str, image: str):
+        """校验镜像用途与服务匹配 (依据 entrypoint/cmd 关键字, docker.image_kind).
+
+        不匹配 (拿 Grafana 镜像当 Prometheus 用) 是确定性错误, 直接失败;
+        识别不出 (自建镜像) 只警告不阻断; inspect 失败 (老 docker) 跳过.
+        """
+        kind = self.docker.image_kind(image)
+        if kind is None:
+            self.log("[%s] 无法读取镜像 %s 的启动命令, 跳过用途校验" % (svc, image),
+                     "warn")
+            return
+        if kind == svc:
+            self.log("[%s] 镜像用途校验通过: %s" % (svc, image))
+            return
+        if kind == "unknown":
+            self.log("[%s] 无法识别镜像 %s 的用途 (自建镜像?), 按选择继续"
+                     % (svc, image), "warn")
+            return
+        names = {"prometheus": "Prometheus", "grafana": "Grafana"}
+        raise DeployFailed(
+            "镜像用途不匹配: %s 是 %s 镜像, 不是服务 [%s] 需要的 %s 镜像. "
+            "请在 \"选择执行机镜像…\" 中改选正确镜像, 或切换镜像获取方式"
+            % (image, names.get(kind, kind), svc, names[svc]))
 
     # docker pull 输出中的重复性进度行 (可带 layer ID 前缀 "abc123: ");
     # 仅节流进主日志, 步骤详情仍逐行刷新
