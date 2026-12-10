@@ -713,29 +713,45 @@ def _docker_tar(tmp_path, name, tag="grafana/grafana:latest", arch="amd64",
 
 
 def test_image_mode_default_online(app):
-    assert app.var_offline.get() is False
+    assert app.var_image_mode.get() == "online"
     _flush(app)
-    # 联网模式: 镜像名输入可见, 离线包选择区/下载链接收起
+    # 联网模式: 镜像名输入可见, 执行机选择区/离线包区/下载链接收起
     assert app.frm_img_online["prometheus"].winfo_ismapped()
     assert app.frm_img_online["grafana"].winfo_ismapped()
+    assert not app.frm_img_host["prometheus"].winfo_ismapped()
+    assert not app.frm_img_host["grafana"].winfo_ismapped()
     assert not app.frm_img_offline["prometheus"].winfo_ismapped()
     assert not app.frm_img_offline["grafana"].winfo_ismapped()
     assert not app.tar_hint_frame.winfo_ismapped()
 
 
 def test_image_mode_switch_toggles_frames(app):
-    app.var_offline.set(True)
+    # 离线模式: 只显示镜像包路径区与下载链接
+    app.var_image_mode.set("offline")
     app._apply_image_mode()
     _flush(app)
     assert not app.frm_img_online["prometheus"].winfo_ismapped()
+    assert not app.frm_img_host["prometheus"].winfo_ismapped()
     assert app.frm_img_offline["prometheus"].winfo_ismapped()
     assert app.frm_img_offline["grafana"].winfo_ismapped()
     assert app.tar_hint_frame.winfo_ismapped()
 
-    app.var_offline.set(False)
+    # 执行机模式: 只显示镜像选择区 (与联网模式共用镜像名)
+    app.var_image_mode.set("host")
+    app._apply_image_mode()
+    _flush(app)
+    assert not app.frm_img_online["prometheus"].winfo_ismapped()
+    assert app.frm_img_host["prometheus"].winfo_ismapped()
+    assert app.frm_img_host["grafana"].winfo_ismapped()
+    assert not app.frm_img_offline["prometheus"].winfo_ismapped()
+    assert not app.tar_hint_frame.winfo_ismapped()
+
+    # 切回联网模式
+    app.var_image_mode.set("online")
     app._apply_image_mode()
     _flush(app)
     assert app.frm_img_online["grafana"].winfo_ismapped()
+    assert not app.frm_img_host["grafana"].winfo_ismapped()
     assert not app.frm_img_offline["grafana"].winfo_ismapped()
     assert not app.tar_hint_frame.winfo_ismapped()
 
@@ -747,25 +763,67 @@ def test_pick_tar_stores_path_and_collect_uses_it(app, monkeypatch, tmp_path):
     monkeypatch.setattr(app_mod.messagebox, "showerror",
                         lambda title, msg: errors.append((title, msg)))
     monkeypatch.setattr(app_mod.filedialog, "askopenfilename", lambda **_kw: tar)
-    app.var_offline.set(True)
+    app.var_image_mode.set("offline")
     app._apply_image_mode()
 
     app._on_pick_tar("grafana")
     assert errors == []  # 选包预检 (peek) 不报错
+    # 路径完整写入输入框 (用户可见且可手改), 摘要与架构进灰字提示
+    assert app.var_tar_graf.get() == tar
+    assert "grafana/grafana:latest" in app.var_tar_hint_graf.get()
+    assert "amd64" in app.var_tar_hint_graf.get()
     assert app.offline_tars["grafana"] == tar
-    assert "grafana_grafana_latest.tar" in app.var_tar_graf.get()
-    assert "amd64" in app.var_tar_graf.get()
 
     config = app._collect_config()
+    assert config.image_mode == "offline"
     assert config.offline_mode is True
     assert config.offline_tars["grafana"] == tar
 
+    # 手输路径 (不点选择按钮) 同样生效: 失焦预检 + 收集
+    tar2 = _docker_tar(tmp_path, "prom_prometheus.tar",
+                       tag="prom/prometheus:latest", arch="amd64")
+    app.var_tar_prom.set(tar2)
+    app._on_tar_entry_changed("prometheus")
+    assert app.offline_tars["prometheus"] == tar2
+    assert "prom/prometheus:latest" in app.var_tar_hint_prom.get()
+    config = app._collect_config()
+    assert config.offline_tars["prometheus"] == tar2
+
     # 切回联网模式后镜像包被忽略
-    app.var_offline.set(False)
+    app.var_image_mode.set("online")
     app._apply_image_mode()
     config = app._collect_config()
     assert config.offline_mode is False
     assert config.offline_tars == {}
+    # 切到执行机模式同样忽略镜像包
+    app.var_image_mode.set("host")
+    config = app._collect_config()
+    assert config.host_mode is True
+    assert config.offline_tars == {}
+
+
+def test_tar_entry_manual_path_feedback(app, monkeypatch, tmp_path):
+    """手输的路径失焦时给出明确反馈: 文件不存在/坏包各提示各的."""
+    errors = []
+    monkeypatch.setattr(app_mod.messagebox, "showerror",
+                        lambda title, msg: errors.append((title, msg)))
+    app.var_image_mode.set("offline")
+    app._apply_image_mode()
+
+    app.var_tar_graf.set(str(tmp_path / "nope.tar"))
+    app._on_tar_entry_changed("grafana")
+    assert "文件不存在" in app.var_tar_hint_graf.get()
+    assert app.var_tar_hint_graf.get().startswith("(")
+
+    junk = _tar_file(tmp_path, "junk.tar")
+    app.var_tar_graf.set(junk)
+    app._on_tar_entry_changed("grafana")
+    assert "镜像包无效" in app.var_tar_hint_graf.get()
+    assert errors == []  # 失焦预检只提示不弹窗 (选包按钮路径才弹窗)
+
+    app.var_tar_graf.set("")
+    app._on_tar_entry_changed("grafana")
+    assert app.var_tar_hint_graf.get() == ""
 
 
 def test_pick_tar_rejects_invalid_package(app, monkeypatch, tmp_path):
@@ -775,7 +833,7 @@ def test_pick_tar_rejects_invalid_package(app, monkeypatch, tmp_path):
     monkeypatch.setattr(app_mod.messagebox, "showerror",
                         lambda title, msg: errors.append((title, msg)))
     monkeypatch.setattr(app_mod.filedialog, "askopenfilename", lambda **_kw: junk)
-    app.var_offline.set(True)
+    app.var_image_mode.set("offline")
     app._apply_image_mode()
 
     app._on_pick_tar("prometheus")
@@ -792,7 +850,7 @@ def test_offline_deploy_requires_tars(app, monkeypatch, tmp_path, no_dialogs):
                       tag="prom/prometheus:latest", arch="amd64")
     monkeypatch.setattr(app_mod.filedialog, "askopenfilename", lambda **_kw: tar)
 
-    app.var_offline.set(True)
+    app.var_image_mode.set("offline")
     app._apply_image_mode()
     app.var_host.set("10.0.0.5")
     app.var_user.set("root")
@@ -806,29 +864,253 @@ def test_offline_deploy_requires_tars(app, monkeypatch, tmp_path, no_dialogs):
     assert app.busy is False
 
 
+def test_offline_deploy_rejects_missing_tar_file(app, monkeypatch, tmp_path,
+                                                 no_dialogs):
+    """路径填了但文件不存在 (手输错路径): 报"镜像包不可用"且不启动部署."""
+    errors = []
+    monkeypatch.setattr(app_mod.messagebox, "showerror",
+                        lambda title, msg: errors.append((title, msg)))
+    app.var_image_mode.set("offline")
+    app._apply_image_mode()
+    app.var_host.set("10.0.0.5")
+    app.var_user.set("root")
+    app.var_tar_prom.set(str(tmp_path / "prom.tar"))     # 文件不存在
+    app.var_tar_graf.set(str(tmp_path / "grafana.tar"))
+
+    app._on_deploy()
+    _flush(app)
+    assert errors and errors[0][0] == "镜像包不可用"
+    assert "prom.tar" in errors[0][1]
+    assert app.busy is False
+
+
 def test_image_mode_and_tars_roundtrip_config(app, tmp_path, monkeypatch, no_dialogs):
     tar = _docker_tar(tmp_path, "prom.tar", tag="prom/prometheus:latest")
     monkeypatch.setattr(app_mod.filedialog, "askopenfilename",
                         lambda **_kw: tar)
-    app.var_offline.set(True)
+    app.var_image_mode.set("offline")
     app._apply_image_mode()
     app._on_pick_tar("prometheus")
 
     app._save_config()
     with open(app_mod.CONFIG_FILE, encoding="utf-8") as fh:
         saved = json.load(fh)
-    assert saved["offline_mode"] is True
+    assert saved["image_mode"] == "offline"
     assert saved["offline_tars"]["prometheus"].endswith("prom.tar")
 
-    # 重载后恢复模式与包路径
-    app.var_offline.set(False)
-    app.offline_tars = {}
+    # 重载后恢复模式与包路径 (含大小/架构摘要)
+    app.var_image_mode.set("online")
     app.var_tar_prom.set("")
+    app.var_tar_hint_prom.set("")
     app._load_saved_config()
     _flush(app)
-    assert app.var_offline.get() is True
-    assert app.offline_tars["prometheus"].endswith("prom.tar")
+    assert app.var_image_mode.get() == "offline"
+    assert app.var_tar_prom.get().endswith("prom.tar")
+    assert "prom/prometheus:latest" in app.var_tar_hint_prom.get()
     assert app.frm_img_offline["prometheus"].winfo_ismapped()
+
+
+def test_config_load_legacy_offline_mode_key(app, tmp_path, monkeypatch,
+                                             no_dialogs):
+    """旧版配置文件写的是布尔 offline_mode: 读取时映射为三态 offline."""
+    tar = _docker_tar(tmp_path, "prom.tar", tag="prom/prometheus:latest")
+    data = {
+        "host": "10.0.0.5",
+        "offline_mode": True,
+        "offline_tars": {"prometheus": tar},
+    }
+    with open(app_mod.CONFIG_FILE, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False)
+    app._load_saved_config()
+    _flush(app)
+    assert app.var_image_mode.get() == "offline"
+    assert app.var_tar_prom.get().endswith("prom.tar")
+
+    # 旧键为 false -> online
+    with open(app_mod.CONFIG_FILE, "w", encoding="utf-8") as fh:
+        json.dump({"offline_mode": False}, fh)
+    app._load_saved_config()
+    _flush(app)
+    assert app.var_image_mode.get() == "online"
+
+
+# ------------------------------------------------------------ 执行机镜像选择
+
+
+def test_host_image_picker_worker_flow(app, monkeypatch):
+    """选择执行机镜像: 后台列 docker images -> 打开选择器 -> 回填镜像名."""
+    created = {}
+
+    class StubPicker:
+        def __init__(self, master, remote, svc, images, on_choose, **kw):
+            created["svc"] = svc
+            created["images"] = list(images)
+            created["remote"] = remote
+            # 模拟用户选中并通过校验
+            on_choose("prom/prometheus:v3.13.0", "prometheus", "amd64")
+
+    monkeypatch.setattr(app_mod, "HostImagePicker", StubPicker)
+    monkeypatch.setattr(app_mod.threading, "Thread", _SyncThread)
+    monkeypatch.setattr(app_mod, "paramiko", object())
+    monkeypatch.setattr(app_mod, "yaml", object())
+
+    remote, _client = _fake_remote({
+        "docker images": FakeExec(
+            out="grafana/grafana:11.6.0\nprom/prometheus:v3.13.0\n"
+                "redis:7\n<none>:<none>\n"),
+    })
+    app.remote = remote
+    app.var_host.set("10.0.0.5")
+    app.var_user.set("root")
+
+    app._on_pick_host_image("prometheus")
+    _flush(app)
+
+    assert created["svc"] == "prometheus"
+    assert created["remote"] is remote
+    # 悬空镜像被过滤, 列表有序
+    assert created["images"] == ["grafana/grafana:11.6.0",
+                                 "prom/prometheus:v3.13.0", "redis:7"]
+    # 选择结果写回镜像名输入框 (与联网模式共用)
+    assert app.var_img_prom.get() == "prom/prometheus:v3.13.0"
+
+
+def test_host_image_picker_requires_host_and_user(app, monkeypatch):
+    errors = []
+    monkeypatch.setattr(app_mod.messagebox, "showerror",
+                        lambda title, msg: errors.append((title, msg)))
+    started = []
+    monkeypatch.setattr(app_mod.threading, "Thread",
+                        lambda target=None, args=(), daemon=None:
+                        started.append(target) or _SyncThread(target, args))
+    app.var_host.set("")
+    app.var_user.set("root")
+
+    app._on_pick_host_image("grafana")
+    assert errors and errors[0][0] == "缺少信息"
+    assert started == []
+
+
+def test_host_image_picker_no_images_notifies(app, monkeypatch):
+    """执行机没有任何本地镜像: 提示而不打开空对话框."""
+    created = []
+    monkeypatch.setattr(app_mod, "HostImagePicker",
+                        lambda *a, **kw: created.append(a))
+    monkeypatch.setattr(app_mod.threading, "Thread", _SyncThread)
+    monkeypatch.setattr(app_mod, "paramiko", object())
+    monkeypatch.setattr(app_mod, "yaml", object())
+    warns = []
+    monkeypatch.setattr(app_mod.messagebox, "showwarning",
+                        lambda title, msg: warns.append((title, msg)))
+
+    remote, _client = _fake_remote({"docker images": FakeExec(out="")})
+    app.remote = remote
+    app.var_host.set("10.0.0.5")
+    app.var_user.set("root")
+
+    app._on_pick_host_image("prometheus")
+    _flush(app)
+    assert created == []
+    assert warns and warns[0][0] == "无可用镜像"
+
+
+def _host_picker(app, handlers, svc="prometheus", images=None):
+    """构造已连接的 HostImagePicker 测试对象."""
+    remote, _client = _fake_remote(handlers)
+    chosen = []
+    dlg = browse_mod.HostImagePicker(
+        app, remote=remote, svc=svc,
+        images=images or ["grafana/grafana:11.6.0", "prom/prometheus:v3.13.0"],
+        on_choose=lambda image, kind, arch: chosen.append((image, kind, arch)))
+    return dlg, chosen
+
+
+def test_host_picker_confirm_matching_kind(app, monkeypatch):
+    """选 Prometheus 镜像给 Prometheus 服务: 校验通过并回调 (用途+架构)."""
+    def _no_ask(*_a, **_kw):
+        raise AssertionError("用途明确时不应弹确认框")
+    monkeypatch.setattr(browse_mod.messagebox, "askyesno", _no_ask)
+    dlg, chosen = _host_picker(app, {
+        "Config.Entrypoint": FakeExec(out="[/bin/prometheus] []\n"),
+        "docker image inspect": FakeExec(out="linux/arm64\n"),
+    })
+    dlg.lst_images.selection_set(1)
+    dlg._confirm()
+    assert chosen == [("prom/prometheus:v3.13.0", "prometheus", "arm64")]
+    assert not dlg.winfo_exists()
+
+
+def test_host_picker_confirm_mismatched_kind_rejected(app):
+    """拿 Grafana 镜像当 Prometheus 用: 状态栏报错, 不回调, 对话框保留."""
+    dlg, chosen = _host_picker(app, {
+        "Config.Entrypoint": FakeExec(out="[] [/usr/share/grafana/bin/grafana]\n"),
+        "docker image inspect": FakeExec(out="linux/amd64\n"),
+    })
+    dlg.lst_images.selection_set(0)  # grafana/grafana:11.6.0
+    dlg._confirm()
+    assert chosen == []
+    status = dlg.var_status.get()
+    assert "Grafana" in status and "Prometheus" in status
+    assert dlg.winfo_exists()
+
+
+def test_host_picker_unknown_kind_asks_user(app, monkeypatch):
+    """自建镜像识别不出用途: 弹确认; 拒绝则不选择, 同意则使用."""
+    handlers = {
+        "Config.Entrypoint": FakeExec(out="[/app/server] []\n"),
+        "docker image inspect": FakeExec(out="linux/arm64\n"),
+    }
+    answers = []
+    holder = {"ok": True}
+
+    def _ask(title, message):
+        answers.append((title, message))
+        return holder["ok"]
+
+    monkeypatch.setattr(browse_mod.messagebox, "askyesno", _ask)
+
+    dlg, chosen = _host_picker(app, handlers)
+    dlg.lst_images.selection_set(1)
+    dlg._confirm()
+    assert answers and answers[0][0] == "镜像用途未识别"
+    assert chosen == [("prom/prometheus:v3.13.0", "unknown", "arm64")]
+
+    holder["ok"] = False
+    dlg2, chosen2 = _host_picker(app, handlers)
+    dlg2.lst_images.selection_set(1)
+    dlg2._confirm()
+    assert chosen2 == []
+    assert "已取消" in dlg2.var_status.get()
+
+
+def test_host_picker_no_selection_prompted(app):
+    """未选中任何镜像就点确定: 状态栏提示, 不发起 SSH 校验."""
+    calls = []
+    remote, _client = _fake_remote({})
+    dlg = browse_mod.HostImagePicker(
+        app, remote=remote, svc="grafana", images=["grafana/grafana:11.6.0"],
+        on_choose=lambda *a: calls.append(a))
+    dlg._confirm()
+    assert calls == []
+    assert "请先在列表中选择" in dlg.var_status.get()
+
+
+def test_host_mode_deploy_requires_image_names(app, monkeypatch, no_dialogs):
+    errors = []
+    monkeypatch.setattr(app_mod.messagebox, "showerror",
+                        lambda title, msg: errors.append((title, msg)))
+    app.var_image_mode.set("host")
+    app._apply_image_mode()
+    app.var_host.set("10.0.0.5")
+    app.var_user.set("root")
+    app.var_img_prom.set("")
+    app.var_img_graf.set("")
+
+    app._on_deploy()
+    _flush(app)
+    assert errors and errors[0][0] == "缺少镜像名"
+    assert "执行机镜像" in errors[0][1]
+    assert app.busy is False
 
 
 # ------------------------------------------------------------ 离线镜像包下载链接
@@ -840,7 +1122,7 @@ def test_tar_download_links_visible_and_clickable(monkeypatch, app):
     assert all(text.startswith("https://") for text in texts)
     assert any("Prometheus" not in text for text in texts)  # 链接文本本身不含服务名
 
-    app.var_offline.set(True)
+    app.var_image_mode.set("offline")
     app._apply_image_mode()
     _flush(app)
     opened = []

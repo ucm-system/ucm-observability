@@ -596,7 +596,7 @@ def test_pipeline_preselected_offline_tar_used_without_pull(tmp_path):
         FakeExec(out=""),  # grafana exists check -> missing
     ]
     cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
-                       offline_mode=True,
+                       image_mode="offline",
                        offline_tars={"prometheus": prom_tar,
                                      "grafana": graf_tar})
     interaction = ScriptedInteraction()
@@ -617,7 +617,7 @@ def test_pipeline_offline_mode_without_tar_fails_cleanly(tmp_path):
     handlers.update(_df_handlers(80000))
     events = EventRecorder()
     cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
-                       offline_mode=True, offline_tars={})
+                       image_mode="offline", offline_tars={})
     pipeline, _, client, _ = build_pipeline(handlers=handlers, events=events,
                                             config=cfg)
     result = pipeline.run()
@@ -638,7 +638,7 @@ def test_pipeline_corrupt_tar_fails_before_upload(tmp_path):
     bad_tar = tmp_path / "grafana_corrupt.tar"
     bad_tar.write_bytes(b"HTML error page instead of a tarball" * 100)
     cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
-                       offline_mode=True,
+                       image_mode="offline",
                        offline_tars={"prometheus": write_image_tar(tmp_path, "p.tar"),
                                      "grafana": str(bad_tar)})
     pipeline, _, client, _ = build_pipeline(handlers=handlers, config=cfg,
@@ -665,7 +665,7 @@ def test_pipeline_arch_mismatch_blocked_and_overridable(tmp_path):
     graf_tar = docker_save_tar(tmp_path, "grafana.tar",
                                tag="grafana/grafana:latest", arch="arm64")
     cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
-                       offline_mode=True,
+                       image_mode="offline",
                        offline_tars={"prometheus": prom_tar, "grafana": graf_tar})
 
     # 拒绝弹窗 -> 终止
@@ -788,6 +788,122 @@ def test_pipeline_pull_success_when_missing(tmp_path):
     result = pipeline.run()
     assert result.ok, result.message
     assert any("docker pull prom/prometheus" in cmd for cmd in client.commands)
+
+
+# ------------------------------------------------------------ 执行机镜像模式
+
+
+def test_deploy_config_image_mode_compat():
+    """image_mode 三态 + 兼容旧布尔 offline_mode + 非法值拒绝."""
+    assert DeployConfig().image_mode == "online"
+    assert DeployConfig().offline_mode is False
+    assert DeployConfig().host_mode is False
+    assert DeployConfig(image_mode="offline").offline_mode is True
+    assert DeployConfig(image_mode="host").host_mode is True
+    # 旧布尔写法 (旧配置/旧调用方)
+    assert DeployConfig(image_mode=True).image_mode == "offline"
+    assert DeployConfig(image_mode=False).image_mode == "online"
+    with pytest.raises(ValueError, match="未知的镜像获取方式"):
+        DeployConfig(image_mode="bogus")
+
+
+def _host_mode_config():
+    return DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                        image_mode="host",
+                        prometheus_image="prom/prometheus:v3.13.0",
+                        grafana_image="grafana/grafana:11.6.0")
+
+
+def _host_kind_handlers(prom_out, graf_out, **base_kw):
+    """执行机镜像模式的应答: 每服务一条 kind-inspect 应答.
+
+    FakeSSHClient 按插入顺序做子串匹配, 因此镜像专属的 kind 键必须放在
+    base_handlers 的泛化 "docker image inspect" 之前 (kind/arch 两条 inspect
+    命令仅 --format 参数不同).
+    """
+    handlers = {}
+    if prom_out is not None:
+        handlers["Entrypoint}} {{.Config.Cmd}}' prom/prometheus"] = \
+            FakeExec(out=prom_out)
+    if graf_out is not None:
+        handlers["Entrypoint}} {{.Config.Cmd}}' grafana/grafana"] = \
+            FakeExec(out=graf_out)
+    handlers.update(base_handlers(**base_kw))
+    return handlers
+
+
+def test_pipeline_host_mode_uses_existing_images():
+    """执行机镜像模式: 镜像已在执行机上 -> 不 pull 不上传, 直接部署."""
+    handlers = _host_kind_handlers(
+        "[/bin/prometheus] []\n", "[] [/usr/share/grafana/bin/grafana]\n")
+    sftp = FakeSFTP()
+    events = EventRecorder()
+    pipeline, _, client, _ = build_pipeline(handlers=handlers, config=_host_mode_config(),
+                                            events=events, sftp=sftp)
+    result = pipeline.run()
+    assert result.ok, result.message
+    # 绝不 pull / load / 上传镜像包 (compose 配置与面板文件照常上传)
+    assert not any("docker pull" in cmd for cmd in client.commands)
+    assert not any("docker load" in cmd for cmd in client.commands)
+    assert not any(local.endswith(".tar") for local, _r in sftp.puts)
+    # 用途与架构校验都执行了
+    assert any("Config.Entrypoint" in cmd for cmd in client.commands)
+    assert any("镜像用途校验通过" in m for m, _l in events.logs)
+    assert any("使用执行机已有镜像" in m for m, _l in events.logs)
+
+
+def test_pipeline_host_mode_missing_image_fails():
+    """镜像不在执行机上: 明确报错 (不静默转成 pull)."""
+    handlers = _host_kind_handlers(None, None, images_output="")
+    handlers.pop("docker pull", None)
+    events = EventRecorder()
+    pipeline, _, client, _ = build_pipeline(handlers=handlers, config=_host_mode_config(),
+                                            events=events)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "不在执行机上" in result.message
+    assert not any("docker pull" in cmd for cmd in client.commands)
+    assert events.status_of("images") == "error"
+
+
+def test_pipeline_host_mode_kind_mismatch_fails():
+    """用途不匹配 (拿 Grafana 镜像当 Prometheus 用): 确定性错误直接终止."""
+    handlers = _host_kind_handlers(
+        "[] [/usr/share/grafana/bin/grafana server]\n", None)
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, config=_host_mode_config(),
+                                       events=events)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "镜像用途不匹配" in result.message
+    assert "Grafana" in result.message
+    assert events.status_of("images") == "error"
+
+
+def test_pipeline_host_mode_unknown_kind_proceeds():
+    """自建镜像识别不出用途: 警告但继续 (用户明确选了该镜像)."""
+    handlers = _host_kind_handlers("[/app/server] []\n", "[/app/server] []\n")
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, config=_host_mode_config(),
+                                       events=events)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert any("无法识别镜像" in m for m, _l in events.logs)
+
+
+def test_pipeline_host_mode_arch_mismatch_confirm(tmp_path):
+    """执行机镜像模式同样做架构校验: 不匹配默认弹窗, 确认后继续."""
+    handlers = _host_kind_handlers("[/bin/prometheus] []\n",
+                                   "[] [/usr/share/grafana/bin/grafana]\n")
+    handlers["uname"] = FakeExec(out="aarch64\n")                      # 执行机 arm64
+    handlers["docker image inspect"] = FakeExec(out="linux/amd64\n")   # 镜像 amd64
+
+    interaction = ScriptedInteraction(confirms=[True, True])  # 两服务均确认继续
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, config=_host_mode_config(),
+                                       interaction=interaction)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert len(interaction.asked_confirms) == 2
 
 
 # ------------------------------------------------------------ 启动/健康失败

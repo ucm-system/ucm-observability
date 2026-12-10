@@ -1,25 +1,29 @@
 # -*- coding: utf-8 -*-
-"""远端目录浏览对话框 (部署目录选择用).
+"""执行机侧选择对话框: 远端目录浏览 + 执行机已有镜像选择.
 
 设计要点:
 - Toplevel 子窗口, 由 DeployApp 在已连接 (或连接成功) 后打开;
-- 只依赖 remote 的 list_dir / make_dir 两个能力 + home 解析 (~ 展开);
-- 双击/回车进入子目录, "上级" 回父目录, "新建文件夹" mkdir -p 并进入;
-- 路径栏可手输跳转 (~ 与相对路径基于 home 解析);
-- 确定后通过 on_choose 回调返回当前绝对路径; 取消/关闭不改任何状态.
+- 只依赖 remote 的少数能力 (list_dir/make_dir/run), DT 测试用假 host;
+- 确定后通过 on_choose 回调返回选择结果; 取消/关闭不改任何状态.
 """
 
 from __future__ import annotations
 
 import posixpath
 import tkinter as tk
-from tkinter import simpledialog, ttk
+from tkinter import messagebox, simpledialog, ttk
 
 from ..core.deploy import resolve_deploy_dir
+from ..core.docker import DockerOps
 
 
 class RemoteDirBrowser(tk.Toplevel):
-    """远端目录浏览器; 确定选择时调用 on_choose(绝对路径)."""
+    """远端目录浏览器; 确定选择时调用 on_choose(绝对路径).
+
+    行为: 只依赖 remote 的 list_dir / make_dir + home 解析 (~ 展开);
+    双击/回车进入子目录, "上级" 回父目录, "新建文件夹" mkdir -p 并进入;
+    路径栏可手输跳转; 取消/关闭不改任何状态.
+    """
 
     def __init__(self, master, remote, home: str, initial: str = "",
                  on_choose=None,
@@ -192,4 +196,125 @@ class RemoteDirBrowser(tk.Toplevel):
             self.grab_release()
         except Exception:
             pass
+        self.destroy()
+
+
+class HostImagePicker(tk.Toplevel):
+    """执行机已有镜像选择器; 校验通过后调用 on_choose(镜像名, 用途, 架构).
+
+    用于"执行机镜像"获取模式: 列表来自 docker images (DeployApp 后台拉取
+    后传入); 点 "确定" 时用 docker image inspect 读取所选镜像的启动命令,
+    校验用途与服务匹配 (拿 Grafana 镜像当 Prometheus 用是确定性错误):
+    - 匹配 -> on_choose 并关闭;
+    - 不匹配 -> 状态栏提示重新选择, 对话框保留;
+    - 识别不出 (自建镜像) / inspect 失败 -> askyesno 交用户决定.
+    """
+
+    _KIND_NAMES = {"prometheus": "Prometheus", "grafana": "Grafana"}
+
+    def __init__(self, master, remote, svc: str, images,
+                 on_choose=None, title: str = "选择执行机镜像"):
+        super().__init__(master)
+        self.title("%s - %s" % (title, self._KIND_NAMES.get(svc, svc)))
+        self.transient(master)
+        self.remote = remote
+        self.svc = svc
+        self.images = list(images)
+        self.on_choose = on_choose
+
+        self.var_status = tk.StringVar(
+            value="共 %d 个本地镜像" % len(self.images))
+        self._build()
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        try:
+            self.grab_set()
+        except Exception:  # 无窗口管理器 (DT 环境) 时忽略
+            pass
+        self.bind("<Escape>", lambda _event: self._cancel())
+
+    # ------------------------------------------------------------ 界面
+
+    def _build(self):
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+        self.minsize(480, 360)
+
+        body = ttk.Frame(self, padding=(10, 10, 10, 4))
+        body.grid(row=1, column=0, sticky="nsew")
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+        self.lst_images = tk.Listbox(body, selectmode=tk.BROWSE,
+                                     exportselection=False,
+                                     font=("Consolas", 10))
+        self.lst_images.grid(row=0, column=0, sticky="nsew")
+        vsb = ttk.Scrollbar(body, orient="vertical", command=self.lst_images.yview)
+        self.lst_images.configure(yscrollcommand=vsb.set)
+        vsb.grid(row=0, column=1, sticky="ns")
+        self.lst_images.bind("<Double-Button-1>", self._on_double_click)
+        self.lst_images.bind("<Return>", self._on_double_click)
+        for name in self.images:
+            self.lst_images.insert(tk.END, name)
+
+        ttk.Label(self, textvariable=self.var_status, foreground="#cc3300",
+                  padding=(12, 0)).grid(row=2, column=0, sticky="w")
+
+        service = self._KIND_NAMES.get(self.svc, self.svc)
+        hint = ttk.Label(
+            self, foreground="#666666", padding=(12, 0, 4, 0),
+            text="列表为执行机本地镜像 (docker images); 确定时会校验所选镜像"
+                 "是否为 %s 镜像, 双击等同确定" % service)
+        hint.grid(row=3, column=0, sticky="w")
+
+        bottom = ttk.Frame(self, padding=(10, 4, 10, 10))
+        bottom.grid(row=4, column=0, sticky="ew")
+        self.btn_ok = ttk.Button(bottom, text="确定 (使用此镜像)",
+                                 command=self._confirm)
+        self.btn_ok.pack(side="right")
+        ttk.Button(bottom, text="取消", command=self._cancel).pack(
+            side="right", padx=(6, 0))
+
+    # ------------------------------------------------------------ 动作
+
+    def _selected_image(self):
+        selection = self.lst_images.curselection()
+        if not selection:
+            return None
+        return self.images[selection[0]]
+
+    def _on_double_click(self, _event=None):
+        self._confirm()
+        return "break"
+
+    def _confirm(self):
+        image = self._selected_image()
+        if not image:
+            self.var_status.set("请先在列表中选择一个镜像")
+            return
+        self.var_status.set("正在校验镜像 %s ..." % image)
+        try:
+            docker = DockerOps(self.remote)
+            kind = docker.image_kind(image)
+            arch = docker.image_arch(image)
+        except Exception as exc:  # noqa: BLE001 - 展示给用户
+            self.var_status.set("镜像信息读取失败: %s" % exc)
+            return
+        service = self._KIND_NAMES.get(self.svc, self.svc)
+        if kind not in (None, "unknown", self.svc):
+            other = self._KIND_NAMES.get(kind, kind)
+            self.var_status.set(
+                "%s 是 %s 镜像, 不是 %s 镜像, 请重新选择" % (image, other, service))
+            return
+        if kind in (None, "unknown"):
+            ok = messagebox.askyesno(
+                "镜像用途未识别",
+                "无法从镜像 %s 的启动命令确认它是 %s 镜像.\n"
+                "选错镜像会导致服务启动失败; 仍要使用该镜像吗?" % (image, service))
+            if not ok:
+                self.var_status.set("已取消, 请重新选择")
+                return
+        if self.on_choose:
+            self.on_choose(image, kind, arch)
+        self.destroy()
+
+    def _cancel(self):
         self.destroy()
