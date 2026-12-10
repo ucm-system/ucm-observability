@@ -94,11 +94,14 @@ class RemoteDirBrowser(tk.Toplevel):
         self.lst_dirs.bind("<Return>", self._on_open_selected)
         # 双击/回车进入后阻止事件向父窗口传播 (避免重复导航)
 
+        # 状态/提示可含较长错误文本, 折行避免被裁 (对话框最小宽 560)
         ttk.Label(self, textvariable=self.var_status, foreground="#cc3300",
-                  padding=(12, 0)).grid(row=2, column=0, sticky="w")
+                  padding=(12, 0), wraplength=520,
+                  justify="left").grid(row=2, column=0, sticky="w")
 
         hint = ttk.Label(
-            self, foreground="#666666", padding=(12, 0, 4, 0),
+            self, foreground="#666666", padding=(12, 0, 4, 0), wraplength=520,
+            justify="left",
             text="列表为子目录, 双击进入; \"确定\" 使用上方当前目录 (该目录已存在或将在部署时创建)")
         hint.grid(row=3, column=0, sticky="w")
 
@@ -255,12 +258,15 @@ class HostImagePicker(tk.Toplevel):
         for name in self.images:
             self.lst_images.insert(tk.END, name)
 
+        # 状态/提示可含较长错误文本, 折行避免被裁 (对话框最小宽 480)
         ttk.Label(self, textvariable=self.var_status, foreground="#cc3300",
-                  padding=(12, 0)).grid(row=2, column=0, sticky="w")
+                  padding=(12, 0), wraplength=440,
+                  justify="left").grid(row=2, column=0, sticky="w")
 
         service = self._KIND_NAMES.get(self.svc, self.svc)
         hint = ttk.Label(
-            self, foreground="#666666", padding=(12, 0, 4, 0),
+            self, foreground="#666666", padding=(12, 0, 4, 0), wraplength=440,
+            justify="left",
             text="列表为执行机本地镜像 (docker images); 确定时会校验所选镜像"
                  "是否为 %s 镜像, 双击等同确定" % service)
         hint.grid(row=3, column=0, sticky="w")

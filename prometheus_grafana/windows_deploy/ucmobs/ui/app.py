@@ -172,10 +172,6 @@ class UiInteraction(Interaction):
 class DeployApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("UCM Observability 部署工具 (Prometheus + Grafana)")
-        self.geometry("980x800")
-        self.minsize(900, 700)
-
         self.remote = RemoteHost()
         self.busy = False
         self.cancel_event = threading.Event()
@@ -186,8 +182,11 @@ class DeployApp(tk.Tk):
         self._load_saved_config()
 
         self.title("UCM Observability 一键部署")
-        self.geometry("1080x680")
-        self.minsize(900, 620)
+        # 左列承载全部配置输入 (镜像包路径/执行机镜像名等), 需要足够宽度:
+        # 980 最小宽度保证左列 >= 560 (低于此路径输入框被挤得过短);
+        # 760 默认高度保证联网模式下配置区 (~630px) 无需滚动即可看全
+        self.geometry("1080x760")
+        self.minsize(980, 620)
 
         self.log("欢迎使用 UCM Observability 部署工具")
         self.log("流程: 连接执行机 -> 检查环境 -> 准备镜像 -> 生成配置 -> 上传 -> 启动 -> 健康检查")
@@ -202,9 +201,11 @@ class DeployApp(tk.Tk):
         # 两列布局: 左列 (SSH + 部署配置, 可滚动), 右列 (部署进度 + 日志)
         main = ttk.Frame(self, padding=10)
         main.pack(fill="both", expand=True)
-        main.columnconfigure(0, weight=5, minsize=430)
-        main.columnconfigure(1, weight=6, minsize=380)
+        # 左列给更大权重与下限: 配置输入行 (模式单选/路径输入) 在 430px 下会横向溢出被裁
+        main.columnconfigure(0, weight=6, minsize=560)
+        main.columnconfigure(1, weight=5, minsize=380)
         main.rowconfigure(0, weight=1)
+        self._main = main
 
         # -- 左列: 滚动容器 (小屏幕下配置区放不下时滚轮滑动)
         left = ttk.Frame(main)
@@ -286,12 +287,17 @@ class DeployApp(tk.Tk):
         # 镜像获取方式 (显式三选一, 避免混填镜像名与镜像包)
         mode_frame = ttk.Frame(cfg)
         mode_frame.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 2))
-        ttk.Label(mode_frame, text="镜像获取方式:").pack(side="left")
+        self.mode_frame = mode_frame
+        ttk.Label(mode_frame, text="镜像获取方式:").pack(anchor="w")
+        # 三个单选钮独占一行 (标签 + 三钮同行的自然宽度 ~520px, 会超出左列可视宽)
+        radios = ttk.Frame(mode_frame)
+        radios.pack(anchor="w")
+        self.frm_mode_radios = radios
         for value, text in (
                 ("online", "联网: 自动 docker pull"),
                 ("offline", "离线: 导入本地镜像包"),
                 ("host", "执行机: 使用已有镜像")):
-            ttk.Radiobutton(mode_frame, text=text, value=value,
+            ttk.Radiobutton(radios, text=text, value=value,
                             variable=self.var_image_mode,
                             command=self._apply_image_mode).pack(
                                 side="left", padx=(6, 0))
@@ -320,31 +326,41 @@ class DeployApp(tk.Tk):
             self.frm_img_online[svc] = online
 
             # 执行机模式与联网模式共用镜像名变量 (同一来源, 不会互相覆盖错乱)
+            # 两行布局: 标签+选择按钮一行, 镜像名输入框独占一整行 (一行放不下)
             host = ttk.Frame(cfg)
             host.grid(row=row, column=0, columnspan=2, sticky="ew")
-            host.columnconfigure(1, weight=1)
-            ttk.Label(host, text=label_text).pack(side="left")
-            ttk.Entry(host, textvariable=img_var).pack(
-                side="left", fill="x", expand=True, padx=(6, 0))
-            ttk.Button(host, text="选择执行机镜像…", width=16,
+            head = ttk.Frame(host)
+            head.pack(fill="x")
+            ttk.Label(head, text=label_text).pack(side="left")
+            ttk.Button(head, text="选择执行机镜像…",
                        command=lambda s=svc: self._on_pick_host_image(s)).pack(
-                           side="left", padx=(6, 0))
+                           side="left", padx=(8, 0))
+            ttk.Entry(host, textvariable=img_var).pack(
+                fill="x", pady=(2, 0))
             self.frm_img_host[svc] = host
 
-            # 离线模式: 路径输入框可直接手输/粘贴本地镜像包路径, 也可点按钮选择
+            # 离线模式两行布局: 路径输入框独占一整行 (完整显示本地包路径),
+            # "浏览…"按钮与摘要 (大小/包内镜像/架构) 放下一行, 不挤压路径输入框
             offline = ttk.Frame(cfg)
             offline.grid(row=row, column=0, columnspan=2, sticky="ew")
-            offline.columnconfigure(1, weight=1)
-            ttk.Button(offline, text="浏览镜像包…", width=14,
-                       command=lambda s=svc: self._on_pick_tar(s)).pack(
-                           side="left")
             tar_entry = ttk.Entry(offline, textvariable=tar_var)
-            tar_entry.pack(side="left", fill="x", expand=True, padx=(6, 0))
+            tar_entry.pack(fill="x")
             tar_entry.bind("<FocusOut>",
                            lambda _e, s=svc: self._on_tar_entry_changed(s))
             self.ent_tar[svc] = tar_entry
-            ttk.Label(offline, textvariable=tar_hint_var,
-                      foreground="#666666").pack(side="left", padx=(6, 0))
+            meta_row = ttk.Frame(offline)
+            meta_row.pack(fill="x", pady=(2, 0))
+            ttk.Button(meta_row, text="浏览…",
+                       command=lambda s=svc: self._on_pick_tar(s)).pack(
+                           side="left")
+            hint_label = ttk.Label(meta_row, textvariable=tar_hint_var,
+                                   foreground="#666666", wraplength=280,
+                                   justify="left")
+            hint_label.pack(side="left", padx=(6, 0))
+            if svc == "prometheus":
+                self.lbl_tar_hint_prom = hint_label
+            else:
+                self.lbl_tar_hint_graf = hint_label
             self.frm_img_offline[svc] = offline
 
             ttk.Label(cfg, text="端口:").grid(row=row, column=2, sticky="e")
@@ -352,21 +368,25 @@ class DeployApp(tk.Tk):
                 row=row, column=3, sticky="w", padx=6, pady=3)
 
         # 离线镜像包下载链接 (可直接点击打开; 仅离线模式显示)
+        # 每个链接独占一行: 两个 URL 同一行的自然宽度超过 1200px, 左列放不下
         tar_hint = ttk.Frame(cfg)
         tar_hint.grid(row=3, column=0, columnspan=4, sticky="w", padx=6)
-        ttk.Label(tar_hint, text="离线镜像包下载地址:", foreground="#666666").pack(
-            side="left")
+        ttk.Label(tar_hint, text="离线镜像包下载地址 (点击打开):",
+                  foreground="#666666").pack(anchor="w")
         self.tar_hint_links = []
         for name, url in (("Prometheus", IMAGE_DOWNLOAD_URLS["prometheus"]),
                           ("Grafana", IMAGE_DOWNLOAD_URLS["grafana"])):
-            link = ttk.Label(tar_hint, text=url, foreground="#0a6cc9",
-                             cursor="hand2")
-            link.pack(side="left", padx=(8, 0))
+            line = ttk.Frame(tar_hint)
+            line.pack(anchor="w", fill="x")
+            ttk.Label(line, text="%s:" % name,
+                      foreground="#666666").pack(side="left")
+            # URL ~75 字符 (~540px): 超出左列可视宽时折行而不是被裁掉
+            link = ttk.Label(line, text=url, foreground="#0a6cc9",
+                             cursor="hand2", wraplength=430, justify="left")
+            link.pack(side="left", padx=(6, 0))
             link.bind("<Button-1>",
                       lambda _e, u=url: webbrowser.open(u))
             self.tar_hint_links.append(link)
-            ttk.Label(tar_hint, text="(%s)" % name, foreground="#666666").pack(
-                side="left", padx=(2, 0))
         self.tar_hint_frame = tar_hint
         # 默认联网模式: 收起离线区
         self._apply_image_mode()
@@ -389,7 +409,7 @@ class DeployApp(tk.Tk):
                  "(prom-data, grafana-data); 离线镜像包导入后自动删除. "
                  "可手输或点 \"浏览…\" 在执行机上选择/新建目录; 支持 ~ 与绝对路径, "
                  "建议放数据盘并预留 2GB 以上 (如 /data/ucm-observability)",
-            foreground="#666666", wraplength=680, justify="left")
+            foreground="#666666", wraplength=500, justify="left")
         self.lbl_dir_hint.grid(row=5, column=0, columnspan=4, sticky="w", padx=6)
         self.var_dir_info = tk.StringVar(
             value="连接执行机后将显示实际部署路径与磁盘剩余空间")
@@ -413,11 +433,12 @@ class DeployApp(tk.Tk):
             target_tools,
             text="格式: 推荐 ip:port (例 10.0.1.9:8000); 兼容 http://ip:port 与 "
                  "http://ip:port/v1, 自动归一化",
-            foreground="#666666")
+            foreground="#666666", wraplength=430, justify="left")
         self.lbl_target_hint.pack(side="left", padx=(8, 0))
         ttk.Label(cfg, text="指标固定从服务 /metrics 采集 (/v1 是 OpenAI API 路径, 无需填写); "
                             "vLLM 与执行机同机时填 host.docker.internal:8000",
-                  foreground="#666666").grid(
+                  foreground="#666666", wraplength=500,
+                  justify="left").grid(
             row=10, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
 
         # 自定义面板

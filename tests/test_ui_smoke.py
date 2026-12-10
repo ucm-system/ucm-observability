@@ -114,11 +114,13 @@ def test_app_two_column_layout_with_scrollable_left(app):
     # 连接区与配置区都在滚动容器内
     frames = list(app._left_inner.winfo_children())
     assert len(frames) == 2
-    # 窗口初始尺寸与最小尺寸已设定
-    assert app.minsize() == (900, 620)
+    # 窗口初始尺寸与最小尺寸已设定 (980 最小宽度保证左列配置区 >= 560)
+    assert app.minsize() == (980, 620)
 
 
 def test_app_mousewheel_scrolls_only_left_area(app):
+    # 放大窗口保证内容未超出视口 (与默认窗高解耦, 不同环境字体度量有差异)
+    app.geometry("1080x980")
     _flush(app)
     # 内容未超出视口时不可滚动, 滚轮不产生效果
     assert app._left_scrollable() is False
@@ -754,6 +756,71 @@ def test_image_mode_switch_toggles_frames(app):
     assert not app.frm_img_host["grafana"].winfo_ismapped()
     assert not app.frm_img_offline["grafana"].winfo_ismapped()
     assert not app.tar_hint_frame.winfo_ismapped()
+
+
+def test_image_mode_layout_entries_fill_rows(app):
+    """排版回归: 输入框独占整行不被同行按钮挤压, 摘要/链接各自换行."""
+    # 离线模式: 路径输入框父容器就是离线区 (不嵌在按钮子行里) => 独占整行
+    app.var_image_mode.set("offline")
+    app._apply_image_mode()
+    _flush(app)
+    for svc in ("prometheus", "grafana"):
+        off = app.frm_img_offline[svc]
+        entry = app.ent_tar[svc]
+        assert entry.master is off
+        assert entry.winfo_y() == 0            # 路径框为首行
+        assert entry.winfo_width() >= off.winfo_width() - 4  # 撑满整行
+        # 摘要提示与 "浏览…" 按钮同在下一行的子行里
+        hint = (app.lbl_tar_hint_prom if svc == "prometheus"
+                else app.lbl_tar_hint_graf)
+        assert hint.master is not off
+        assert hint.master in off.winfo_children()      # 在离线区的第二行
+        assert hint.master.winfo_y() > entry.winfo_height()  # 位于路径框之下
+
+    # 执行机模式: 镜像名输入框独占整行 (标签+按钮在上一行)
+    app.var_image_mode.set("host")
+    app._apply_image_mode()
+    _flush(app)
+    for svc in ("prometheus", "grafana"):
+        host = app.frm_img_host[svc]
+        entries = [w for w in host.winfo_children()
+                   if w.winfo_class() == "TEntry"]
+        assert len(entries) == 1
+        assert entries[0].winfo_y() > 0          # 在标签+按钮行之下
+        assert entries[0].winfo_width() >= host.winfo_width() - 4
+
+
+def test_left_column_content_fits_viewport(app):
+    """排版回归: 最宽的离线模式下, 左列内容自然宽不应明显超出画布可视宽."""
+    app.var_image_mode.set("offline")
+    app._apply_image_mode()
+    _flush(app)
+    req = app._left_inner.winfo_reqwidth()
+    view = app.canvas.winfo_width()
+    # 允许 10% 容差吸收不同环境 (DPI/字体) 的度量差异; 旧排版溢出 ~60%
+    assert req <= view * 1.10, "左列内容横向溢出: req=%s > view=%s" % (req, view)
+
+
+def test_mode_radios_and_download_links_own_rows(app):
+    """排版回归: 三个模式单选钮独占一行 (标签单独一行), 下载链接每行一条."""
+    # 单选钮在 mode_frame 的子框架里, mode_frame 直接子件 = 标签 + 单选钮容器
+    kinds = [w.winfo_class() for w in app.mode_frame.winfo_children()]
+    assert kinds == ["TLabel", "TFrame"]
+    radios = app.frm_mode_radios.winfo_children()
+    assert len(radios) == 3
+    assert all(w.winfo_class() == "TRadiobutton" for w in radios)
+    assert [r.cget("value") for r in radios] == ["online", "offline", "host"]
+
+    # 下载链接: 每条链接独占一行 (两个 URL 同行自然宽 > 1200px 放不下)
+    app.var_image_mode.set("offline")
+    app._apply_image_mode()
+    _flush(app)
+    rows = {label.master for label in app.tar_hint_links}
+    assert len(rows) == 2
+    # 链接文本本身仍是 URL (服务名在同行左侧的独立标签)
+    for label in app.tar_hint_links:
+        assert label["text"].startswith("https://")
+        assert label["text"] in app_mod.IMAGE_DOWNLOAD_URLS.values()
 
 
 def test_pick_tar_stores_path_and_collect_uses_it(app, monkeypatch, tmp_path):
