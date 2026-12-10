@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import json
 import re
 import shlex
 import shutil
@@ -22,11 +23,12 @@ from typing import Callable, Dict, List, Optional
 
 import yaml
 
+from .. import __version__
 from ..resources import (DASHBOARDS_DIR, DATASOURCE_YML, PROVIDER_YML,
                          load_compose_template, load_prometheus_template)
 from .dashboards import collect_dashboards, write_dashboards
-from .docker import (DockerError, DockerOps, excerpt, normalize_image,
-                     peek_tar, same_image_id, short_image_id)
+from .docker import (DEPLOYMENT_MARKER, DockerError, DockerOps, excerpt,
+                     normalize_image, peek_tar, same_image_id, short_image_id)
 
 TARGET_RE = re.compile(r"^(\[[0-9a-fA-F:]+\]|[\w.-]+):(\d+)$")
 
@@ -714,7 +716,32 @@ class DeployPipeline:
         write_dashboards(items, os.path.join(self._staging, "dashboards"))
         self.log("待导入面板 %d 个: %s"
                  % (len(items), ", ".join(item.title for item in items)))
+        self._stage_deploy_marker()
         return "配置已生成 (面板 %d 个)" % len(items)
+
+    def _stage_deploy_marker(self):
+        """部署标记文件 (随部署文件上传到部署目录).
+
+        供本工具日后探测/展示/卸载: DockerOps.find_deployments 读取
+        (容器 compose 标签定位目录, 标记文件补充部署信息). 只记录非敏感
+        信息 — 镜像/端口/采集目标/时间, 绝不写密码.
+        """
+        info = {
+            "schema": "ucmobs-deploy/1",
+            "tool_version": __version__,
+            "deployed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "host": self.config.host,
+            "remote_dir": self._remote_dir,
+            "image_mode": self.config.image_mode,
+            "images": dict(self._images),
+            "ports": {"prometheus": int(self.config.prometheus_port),
+                      "grafana": int(self.config.grafana_port)},
+            "vllm_targets": list(self.config.vllm_targets),
+            "custom_dashboards": len(self.config.custom_dashboards),
+        }
+        path = os.path.join(self._staging, DEPLOYMENT_MARKER)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(info, fh, ensure_ascii=False, indent=2)
 
     def _stage_prometheus(self):
         data = load_prometheus_template()

@@ -155,6 +155,23 @@ class DockerOps:
     def published_ports(self) -> set[int]          # docker ps 端口解析
     def wait_grafana_ready(self, port, timeout=300, interval=3, on_poll=None) -> bool
         # 远端 curl /api/health 轮询; curl 缺失则回退 compose ps 状态
+
+# 已部署服务探测 (find_deployments)
+DEPLOYMENT_MARKER = ".ucmobs-deploy.json"   # 部署目录中的部署标记文件名
+SERVICE_CONTAINERS = ("prometheus_server", "grafana_server")   # 本工具部署的容器名
+
+    def read_deploy_marker(remote_dir) -> dict | None
+        # cat 部署标记文件并解析 JSON; 无/损坏/非对象返回 None
+    def find_deployments(extra_dirs=()) -> list[dict]
+        # 探测执行机上由本工具部署的监控栈:
+        # ① docker ps -a 找 prometheus_server/grafana_server 容器, 读容器
+        #    的 com.docker.compose.project.working_dir 标签定位部署目录
+        #    (不依赖本地记忆, 程序重启后仍可探测);
+        # ② 每个目录读部署标记文件补充部署信息 (镜像/端口/时间, 无敏感数据);
+        # ③ extra_dirs (如界面当前配置的目录) 探查容器已删但目录/数据残留;
+        # 返回 [{dir: str|None, services: {名: {image, status}}, marker: dict|None}]
+        # 按目录排序; dir=None 表示容器缺 compose 标签 (不可经本工具卸载);
+        # docker 不可用时返回 [] 不报错
 ```
 
 ### 4.3 面板 (`core/dashboards.py`)
@@ -260,7 +277,7 @@ image_mode == "host" (执行机镜像模式)?
 | 1 | connect | 连接执行机 | SSH 连接 + 系统信息 | `正在连接 root@10.0.0.5:22 ...`、`SSH 连接成功` |
 | 2 | env | 检查环境 | docker 版本、compose 检测、CPU 架构(uname -m, 供镜像包比对)、部署目录解析、磁盘剩余空间检查(不足 2GB 需确认)、部署目录文件系统检查(stat -f -c %T; NFS 需确认 — Prometheus 不支持 NFS 存 TSDB, Grafana 建库在 NFS 上可能卡死)、端口占用检测(冲突需确认) | `docker 27.0.3 已安装`、`执行机 CPU 架构: amd64`、`部署目录所在磁盘剩余 78.1GB`、`部署目录文件系统: ext4`、`端口 9090/3000 空闲` |
 | 3 | images | 准备镜像 | 逐服务: 执行机镜像模式=镜像须在执行机上且用途匹配(不 pull 不上传); 已存在且无镜像包则跳过, **有镜像包时比对镜像 ID — 一致才复用执行机镜像(日志告知), 不一致重新导入包覆盖同名标签, 无法比对保守导入**; 离线模式用所选包导入(缺包报错, 不 pull); 联网模式预选包兼容导入 / 自动 pull / 失败交互。**架构校验**: 三种路径全覆盖 — 执行机模式与在线路径(已存在/pull 后)用 `docker image inspect` 读镜像实际架构比对, 离线包导入前读包内清单比对, 不符弹窗确认。**用途校验**(执行机模式): `image_kind` 依据 entrypoint/cmd 关键字识别 Prometheus/Grafana, 不匹配直接终止。pull 可见性: 里程碑行进主日志、噪音进度行 5s 节流、静默 5s 心跳提示、行级+静默期取消 | `使用执行机已有镜像: prom/prometheus:v3.13.0`、`[prometheus] 镜像用途校验通过: ...`、`[grafana] 执行机已有镜像与镜像包不一致 (执行机 ab12cd34ef56, 镜像包 1234567890ab), 将重新导入镜像包覆盖同名标签`、`[prometheus] 执行机已有镜像与镜像包内容一致 (ID ab12cd34ef56), 直接使用执行机已有镜像, 跳过导入`、`离线模式: 使用本地镜像包 ...`、`prom/prometheus:latest 不存在,开始 docker pull...`、`docker pull 无新输出 15s (下载较慢或网络不可达), 可点 "取消" 中止 ...`、`上传镜像包 45% (120MB/266MB)`、`[grafana] 镜像架构匹配: grafana/grafana:latest (arm64)` |
-| 4 | config | 生成配置 | 本地暂存: 按目标生成 prometheus.yml、改写 compose(镜像/端口/持久化/自启/指标保留上限)、收集面板(内置+自定义) | `生成 prometheus.yml: 2 个采集目标`、`面板 7 个: 内置 5 + 自定义 2` |
+| 4 | config | 生成配置 | 本地暂存: 按目标生成 prometheus.yml、改写 compose(镜像/端口/持久化/自启/指标保留上限)、收集面板(内置+自定义)、**写部署标记文件 `.ucmobs-deploy.json`** (部署信息: 时间/版本/镜像/端口/目标, 不含密码 — 供日后探测/查看/卸载) | `生成 prometheus.yml: 2 个采集目标`、`面板 7 个: 内置 5 + 自定义 2` |
 | 5 | upload | 上传文件 | 创建并放行数据目录写权限 (chown 给镜像容器内用户, 非 root 登录回退 chmod), SFTP 上传暂存目录(逐文件进度) | `放行数据目录写权限 ...`、`上传 dashboards/grafana_vllm.json` |
 | 6 | start | 启动服务 | `docker compose up -d --force-recreate`(流式输出; 重新部署也强制重建容器 — 应用新上传的 prometheus.yml, 并避开旧容器约 60s 的重启退避窗口) | compose 输出逐行入日志 |
 | 7 | health | 健康检查 | compose ps 校验 + Grafana `/api/health` 轮询(默认 300s, NFS/慢磁盘首次启动留足时间); 超时后复查 ps 区分"启动慢"与"崩溃"并加抓 grafana 专属日志 | `等待 Grafana 就绪 (3/100)...`、`Grafana 已就绪` |
@@ -275,7 +292,8 @@ image_mode == "host" (执行机镜像模式)?
 - 数据目录权限: bind-mount 目录归 SSH 登录用户所有, 而官方镜像容器内用户不同 (`prom/prometheus` -> `nobody:65534`, `grafana/grafana` -> `grafana:472`); upload 步骤对两个数据目录 `chown` 给容器内用户, 非 root 登录无权 chown 时回退 `chmod -R a+rwX`, 两者均失败则上传步骤直接报错 — 否则容器启动后写数据目录 permission denied, 无限崩溃重启;
 - 部署目录由用户配置(`resolve_deploy_dir` 解析 `~`/相对/绝对路径),env 步骤经 `df -Pm` 检查其所在磁盘剩余空间,低于 2GB(MIN_FREE_MB_WARN)时交互确认;
 - `grafana-datasource.yml`、`grafana-dashboard-provider.yml` 原样上传(provider 面板目录 `/var/lib/grafana/dashboards` 会加载目录下全部 JSON,即自动导入通道);
-- 面板: 内置 5 个 + 用户自定义,统一写入 `dashboards/`,重名自动加序号后缀。
+- 面板: 内置 5 个 + 用户自定义,统一写入 `dashboards/`,重名自动加序号后缀;
+- 部署标记文件: config 步骤在暂存目录写 `.ucmobs-deploy.json`(schema `ucmobs-deploy/1`, 记录工具版本/部署时间/host/目录/镜像模式/镜像/端口/vLLM 目标/自定义面板数 — 绝不含密码), 随 upload 步骤进部署目录; `DockerOps.find_deployments` 读它展示部署详情, 老部署(无标记)仅凭容器识别。
 
 ## 6. UI 设计 (`ui/app.py`)
 
@@ -286,9 +304,10 @@ image_mode == "host" (执行机镜像模式)?
 - **执行机镜像选择 (`ui/browse.py` HostImagePicker)**: `_on_pick_host_image` 后台连接 (复用 `_ensure_connection`) + `docker images --format` 列表 (过滤 `<none>`, 排序) → 主线程 Toplevel 模态列表 (双击=确定); 确定时 SSH 读所选镜像 `image_kind` (entrypoint/cmd 关键字) + `image_arch`: 用途与服务不匹配 → 状态栏拒绝并保留对话框; 识别不出/inspect 失败 → askyesno 由用户决定; 通过则 on_choose(镜像名, 用途, 架构) 回填镜像名输入框并记日志; 执行机无镜像时提示而不开空对话框;
 - **远端目录浏览器 (`ui/browse.py`)**: Toplevel 模态对话框 — 子目录列表(双击/回车进入, `return "break"` 阻止事件冒泡)、路径栏跳转(`~`/相对路径基于 home 解析并 normpath, 失败提示并还原)、上级、新建文件夹(`mkdir -p`, 拒绝含 `/`、`.`/`..`、`-` 开头的名字); 初始目录不存在时逐级回退到可列出的祖先; 确定回调返回绝对路径, 取消不改状态;
 - **步骤面板**: 8 行步骤,状态图标 `○ 待执行 / ● 进行中 / ✓ 完成 / ✗ 失败 / − 跳过`,当前步骤行显示实时详情文本;底部总进度条;
-- **操作区**: `开始部署`、`卸载…`、`打开 Grafana 面板`(部署成功后启用,`webbrowser.open`)、`清空日志`、`导出日志`;成功后同时自动打开浏览器并记录日志;
+- **操作区**: `开始部署`、`卸载…`、`查看已部署…`、`打开 Grafana 面板`(部署成功后启用,`webbrowser.open`)、`清空日志`、`导出日志`;成功后同时自动打开浏览器并记录日志;
 - **日志区**: 彩色级别标签(`[信息]/[成功]/[警告]/[错误]`),步骤头行 `==== 步骤 3/8: 准备镜像 ====`;
-- **线程模型**: 部署/卸载/连接测试在 `threading.Thread` 执行;所有 UI 更新经 `after(0, ...)`;工作线程弹窗用事件同步(与 main 分支既有模式一致)。
+- **已部署服务探测 (`ui/browse.py` DeploymentsDialog)**: `查看已部署…` 后台连接 (复用 `_ensure_connection`) + `DockerOps.find_deployments`(容器 compose 标签定位目录, 界面当前配置目录作为 extra_dirs 探查残留) → 主线程 Toplevel 对话框: 按目录列出部署 (含运行状态摘要), 选中显示详情 (容器/镜像/状态 + 标记文件的部署信息); `卸载此部署…` 走 `_confirm_and_uninstall(探测到的目录)` — **不依赖界面输入框的目录**; `目录载入到界面` 回填部署目录输入框并刷新磁盘信息; 目录未知 (容器缺 compose 标签) 的条目按钮禁用; 执行机上无部署时提示而不开空对话框; 探测/连接失败弹窗指引核对凭据;
+- **线程模型**: 部署/卸载/连接测试/探测在 `threading.Thread` 执行;所有 UI 更新经 `after(0, ...)`;**状态栏只经单层 after 写入** — `set_status` 内部即 post(`var_status.set`), 各 worker 直接调用它; `UiEvents` 早期版本 post(`app.set_status`) 双层排队, 步骤文案的二级入队会晚于 worker 收尾 `set_status("部署成功"/"卸载完成")` 的一级入队, 把最终状态盖回步骤文案 (FIFO 按入队而非发起时间), 已修正;工作线程弹窗用事件同步(与 main 分支既有模式一致)。
 
 ## 7. 测试策略 (DT)
 
