@@ -285,6 +285,8 @@ class DeployApp(tk.Tk):
         self.var_img_graf = tk.StringVar()
         self.var_port_prom = tk.StringVar()
         self.var_port_graf = tk.StringVar()
+        self.var_container_prom = tk.StringVar()
+        self.var_container_graf = tk.StringVar()
         self.var_deploy_dir = tk.StringVar(value="~/ucm-observability")
         # 镜像获取方式三选一: online=联网 pull / offline=离线导入镜像包 / host=执行机已有镜像
         self.var_image_mode = tk.StringVar(value="online")
@@ -372,10 +374,29 @@ class DeployApp(tk.Tk):
             ttk.Entry(cfg, textvariable=port_var, width=7).grid(
                 row=row, column=3, sticky="w", padx=6, pady=3)
 
+        # 容器名 (高级选项): 默认沿用模板内置名; 同机部署第二套监控栈时
+        # 必须改容器名 (docker 容器名全主机唯一), 并配不同的端口.
+        # 两行布局: 输入框一行, 提示一行 (同行放不下)
+        container_row = ttk.Frame(cfg)
+        container_row.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+        inputs = ttk.Frame(container_row)
+        inputs.pack(fill="x")
+        ttk.Label(inputs, text="容器名 (高级):").pack(side="left")
+        ttk.Entry(inputs, textvariable=self.var_container_prom,
+                  width=18).pack(side="left", padx=(6, 0))
+        ttk.Entry(inputs, textvariable=self.var_container_graf,
+                  width=18).pack(side="left", padx=(6, 0))
+        self.lbl_container_hint = ttk.Label(
+            container_row,
+            text="默认 prometheus_server / grafana_server; "
+                 "同一台执行机部署第二套时, 改容器名并换端口即可避免冲突",
+            foreground="#666666", wraplength=500, justify="left")
+        self.lbl_container_hint.pack(anchor="w", pady=(2, 0))
+
         # 离线镜像包下载链接 (可直接点击打开; 仅离线模式显示)
         # 每个链接独占一行: 两个 URL 同一行的自然宽度超过 1200px, 左列放不下
         tar_hint = ttk.Frame(cfg)
-        tar_hint.grid(row=3, column=0, columnspan=4, sticky="w", padx=6)
+        tar_hint.grid(row=4, column=0, columnspan=4, sticky="w", padx=6)
         ttk.Label(tar_hint, text="离线镜像包下载地址 (点击打开):",
                   foreground="#666666").pack(anchor="w")
         self.tar_hint_links = []
@@ -397,9 +418,9 @@ class DeployApp(tk.Tk):
         self._apply_image_mode()
 
         # 部署目录 (可手输, 也可浏览远端目录选择)
-        ttk.Label(cfg, text="部署目录:").grid(row=4, column=0, sticky="w")
+        ttk.Label(cfg, text="部署目录:").grid(row=5, column=0, sticky="w")
         dir_row = ttk.Frame(cfg)
-        dir_row.grid(row=4, column=1, sticky="ew", padx=6, pady=3)
+        dir_row.grid(row=5, column=1, sticky="ew", padx=6, pady=3)
         dir_row.columnconfigure(0, weight=1)
         self.ent_deploy_dir = ttk.Entry(dir_row, textvariable=self.var_deploy_dir)
         self.ent_deploy_dir.grid(row=0, column=0, sticky="ew")
@@ -415,23 +436,23 @@ class DeployApp(tk.Tk):
                  "可手输或点 \"浏览…\" 在执行机上选择/新建目录; 支持 ~ 与绝对路径, "
                  "建议放数据盘并预留 2GB 以上 (如 /data/ucm-observability)",
             foreground="#666666", wraplength=500, justify="left")
-        self.lbl_dir_hint.grid(row=5, column=0, columnspan=4, sticky="w", padx=6)
+        self.lbl_dir_hint.grid(row=6, column=0, columnspan=4, sticky="w", padx=6)
         self.var_dir_info = tk.StringVar(
             value="连接执行机后将显示实际部署路径与磁盘剩余空间")
         ttk.Label(cfg, textvariable=self.var_dir_info,
                   foreground="#0a6cc9").grid(
-            row=6, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
+            row=7, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
 
         # vLLM 目标 (一个服务一个输入框, 避免用户手动换行)
         ttk.Label(cfg, text="vLLM 服务地址 (一个服务一个输入框):").grid(
-            row=7, column=0, columnspan=4, sticky="w", pady=(8, 0))
+            row=8, column=0, columnspan=4, sticky="w", pady=(8, 0))
         self.frm_targets = ttk.Frame(cfg)
-        self.frm_targets.grid(row=8, column=0, columnspan=4, sticky="ew", padx=6)
+        self.frm_targets.grid(row=9, column=0, columnspan=4, sticky="ew", padx=6)
         self.target_rows = []
         self._add_target_row(self.DEFAULT_TARGET)
 
         target_tools = ttk.Frame(cfg)
-        target_tools.grid(row=9, column=0, columnspan=4, sticky="w", padx=6, pady=(2, 0))
+        target_tools.grid(row=10, column=0, columnspan=4, sticky="w", padx=6, pady=(2, 0))
         ttk.Button(target_tools, text="+ 添加服务", width=10,
                    command=self._on_add_target).pack(side="left")
         self.lbl_target_hint = ttk.Label(
@@ -444,11 +465,11 @@ class DeployApp(tk.Tk):
                             "vLLM 与执行机同机时填 host.docker.internal:8000",
                   foreground="#666666", wraplength=500,
                   justify="left").grid(
-            row=10, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
+            row=11, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
 
         # 自定义面板
         dash_frame = ttk.Frame(cfg)
-        dash_frame.grid(row=11, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        dash_frame.grid(row=12, column=0, columnspan=4, sticky="ew", pady=(6, 0))
         ttk.Label(dash_frame, text="自定义面板 JSON (可选, 部署时一并导入):").pack(side="left")
         ttk.Button(dash_frame, text="添加文件…", command=self._on_add_dashboards).pack(
             side="left", padx=(8, 0))
@@ -456,7 +477,7 @@ class DeployApp(tk.Tk):
             side="left", padx=(4, 0))
         self.lst_dashboards = tk.Listbox(cfg, height=3, selectmode=tk.EXTENDED,
                                          exportselection=False, font=("Consolas", 9))
-        self.lst_dashboards.grid(row=12, column=0, columnspan=4, sticky="ew", padx=6, pady=3)
+        self.lst_dashboards.grid(row=13, column=0, columnspan=4, sticky="ew", padx=6, pady=3)
 
         # -- 右列: 部署进度 + 日志
         right = ttk.Frame(main)
@@ -619,7 +640,9 @@ class DeployApp(tk.Tk):
         for name, var in (("prometheus_image", self.var_img_prom),
                           ("grafana_image", self.var_img_graf),
                           ("prometheus_port", self.var_port_prom),
-                          ("grafana_port", self.var_port_graf)):
+                          ("grafana_port", self.var_port_graf),
+                          ("prometheus_container", self.var_container_prom),
+                          ("grafana_container", self.var_container_graf)):
             if data.get(name):
                 var.set(str(data[name]))
         for path in data.get("custom_dashboards") or []:
@@ -637,6 +660,8 @@ class DeployApp(tk.Tk):
             "grafana_image": self.var_img_graf.get().strip(),
             "prometheus_port": self.var_port_prom.get().strip(),
             "grafana_port": self.var_port_graf.get().strip(),
+            "prometheus_container": self.var_container_prom.get().strip(),
+            "grafana_container": self.var_container_graf.get().strip(),
             "image_mode": self.var_image_mode.get(),
             "offline_tars": dict(self.offline_tars),
             "custom_dashboards": list(self._custom_dashboard_paths()),
@@ -1106,6 +1131,10 @@ class DeployApp(tk.Tk):
             grafana_image=self.var_img_graf.get().strip(),
             prometheus_port=int(self.var_port_prom.get().strip()),
             grafana_port=int(self.var_port_graf.get().strip()),
+            prometheus_container=self.var_container_prom.get().strip()
+                                  or "prometheus_server",
+            grafana_container=self.var_container_graf.get().strip()
+                              or "grafana_server",
             vllm_targets=targets,
             deploy_dir=self.var_deploy_dir.get().strip() or "~/ucm-observability",
             custom_dashboards=list(self._custom_dashboard_paths()),

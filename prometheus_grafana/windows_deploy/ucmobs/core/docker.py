@@ -357,22 +357,28 @@ class DockerOps:
     def find_deployments(self, extra_dirs: Iterable[str] = ()) -> List[dict]:
         """探测执行机上由本工具部署的监控栈.
 
-        依据: ① 容器名 (prometheus_server / grafana_server) + 容器的 compose
-        working_dir 标签定位部署目录 — 覆盖程序退出后重新打开的场景, 不依赖
-        本地记忆; ② 部署目录中的标记文件 .ucmobs-deploy.json (本工具新版本
-        部署时写入; 老部署无标记, 仍可通过容器识别). extra_dirs 额外探查
-        (如界面当前配置的目录) — 覆盖容器已被删但目录/数据残留的情况.
+        容器名已可由用户自定义 (同机多套栈), 探测不依赖容器名:
+        ① 只看 compose 容器 (docker ps --filter label=com.docker.compose.
+        project), 每个容器经 compose working_dir 标签定位部署目录;
+        ② 目录里有部署标记文件 .ucmobs-deploy.json -> 本工具部署
+          (容器名无论是否自定义都能识别);
+        ③ 无标记但容器名仍是内置默认 (prometheus_server / grafana_server)
+          -> 旧版本部署 (固定容器名时代);
+        其它 compose 项目 (无标记且名字不匹配) 不列出. extra_dirs 额外
+        探查容器已删但目录/数据残留的情况 (如界面当前配置的目录).
 
-        返回 [{dir: str|None, services: {name: {image, status}}, marker: dict|None}],
+        返回 [{dir: str|None, services: {名: {image, status}}, marker: dict|None}],
         按目录排序; 无 dir 的记录表示容器缺少 compose 标签 (无法定位目录,
         不能通过本工具卸载, 仅展示).
         """
         found: dict = {}
-        ps = self.host.run("docker ps -a --format '{{.Names}}|{{.Image}}|{{.Status}}'")
+        ps = self.host.run(
+            "docker ps -a --filter label=com.docker.compose.project "
+            "--format '{{.Names}}|{{.Image}}|{{.Status}}'")
         if ps.code == 0:
             for line in (ps.out or "").splitlines():
                 parts = [p.strip() for p in line.split("|")]
-                if len(parts) != 3 or parts[0] not in SERVICE_CONTAINERS:
+                if len(parts) != 3 or not parts[0]:
                     continue
                 name, image, status = parts
                 workdir = self._container_compose_dir(name)
@@ -388,11 +394,18 @@ class DockerOps:
             found[extra] = {"dir": extra, "services": {}, "marker": None}
         deployments = []
         for record in found.values():
+            services = record["services"]
+            has_default_names = any(
+                name in SERVICE_CONTAINERS for name in services)
             if record["dir"] is not None:
                 record["marker"] = self.read_deploy_marker(record["dir"])
-                if not record["marker"] and not record["services"]:
-                    # 目录既无容器也无标记: 不是本工具的部署, 不列出
+                # 本工具部署的判定: 有标记文件 (新版本, 容器名可自定义),
+                # 或容器名仍是内置默认 (旧版本); 别人的 compose 项目不列
+                if not (record["marker"] or has_default_names):
                     continue
+            elif not has_default_names:
+                # 目录未知: 只有内置默认名的容器才是 (旧版手起容器)
+                continue
             deployments.append(record)
         deployments.sort(key=lambda r: (r["dir"] is None, r["dir"] or ""))
         return deployments
@@ -623,8 +636,20 @@ class DockerOps:
                 ports.add(int(match.group(1)))
         return ports
 
-    def published_ports(self) -> Set[int]:
-        result = self.host.run("docker ps --format '{{.Ports}}'")
+    def published_ports(self, own_dir: Optional[str] = None) -> Set[int]:
+        """docker 容器发布的宿主机端口.
+
+        own_dir 指定时只统计该部署目录 (compose working_dir 标签) 的容器 —
+        端口冲突检查只豁免"自己"的容器; 其它容器占用的端口必须算冲突,
+        否则同机第二套栈会放行到 compose up 才报 port is already allocated.
+        """
+        command = "docker ps --format '{{.Ports}}'"
+        if own_dir:
+            command = ("docker ps --filter %s --format '{{.Ports}}'"
+                       % shlex.quote(
+                           "label=com.docker.compose.project.working_dir="
+                           + own_dir.rstrip("/")))
+        result = self.host.run(command)
         ports: Set[int] = set()
         for segment in (result.out or "").replace(",", " ").split():
             match = re.match(r".*?:(\d+)->", segment)
@@ -632,14 +657,19 @@ class DockerOps:
                 ports.add(int(match.group(1)))
         return ports
 
-    def port_conflicts(self, ports: Iterable[int]) -> List[int]:
-        """返回被非本机 docker 容器占用的端口列表."""
+    def port_conflicts(self, ports: Iterable[int],
+                       own_dir: Optional[str] = None) -> List[int]:
+        """返回被占用的端口列表 (own_dir 部署目录自身的容器豁免).
+
+        同目录重新部署时, 自己旧容器占的端口不算冲突 (compose 会重建);
+        其它 docker 容器与非 docker 进程占用的端口都算冲突, 需交互确认.
+        """
         candidates = list(dict.fromkeys(ports))
         listening = self.listening_ports()
         busy = [p for p in candidates if p in listening]
         if not busy:
             return []
-        published = self.published_ports()
+        published = self.published_ports(own_dir=own_dir)
         return [p for p in busy if p not in published]
 
     # ------------------------------------------------------------ 健康检查

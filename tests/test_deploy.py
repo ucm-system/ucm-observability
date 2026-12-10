@@ -259,6 +259,41 @@ def test_pipeline_happy_path_all_steps_and_events():
     assert any("Grafana 面板" in m for m, _l in events.logs)
 
 
+def test_pipeline_custom_container_names_written_to_compose(tmp_path):
+    """容器名可配置 (同机第二套栈): 自定义名写入 compose, 标记文件记录."""
+    sftp = FakeSFTP()
+    cfg = DeployConfig(
+        host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+        prometheus_container="ucmobs2-prometheus",
+        grafana_container="ucmobs2-grafana",
+        deploy_dir="/data/stack2",
+    )
+    pipeline, _, _, _ = build_pipeline(handlers=base_handlers(), sftp=sftp,
+                                       config=cfg)
+    result = pipeline.run()
+    assert result.ok, result.message
+
+    compose = yaml.safe_load(
+        sftp.files["/data/stack2/docker-compose.yaml"].decode("utf-8"))
+    assert compose["services"]["prometheus"]["container_name"] == "ucmobs2-prometheus"
+    assert compose["services"]["grafana"]["container_name"] == "ucmobs2-grafana"
+    marker = json.loads(
+        sftp.files["/data/stack2/.ucmobs-deploy.json"].decode("utf-8"))
+    assert marker["containers"] == {"prometheus": "ucmobs2-prometheus",
+                                    "grafana": "ucmobs2-grafana"}
+
+
+def test_pipeline_rejects_invalid_container_names():
+    """非法容器名 (docker 名规则): 校验失败返回结果对象, 不连 SSH."""
+    for bad in ("", "-abc", "a b", "名字!"):
+        cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                           prometheus_container=bad)
+        pipeline, _, _, _ = build_pipeline(handlers=base_handlers(), config=cfg)
+        result = pipeline.run()
+        assert not result.ok
+        assert "容器名无效" in result.message
+
+
 def test_pipeline_writes_deploy_marker(tmp_path):
     """部署时在部署目录写入标记文件 (供日后探测/展示/卸载), 不含敏感信息."""
     sftp = FakeSFTP()
@@ -277,6 +312,8 @@ def test_pipeline_writes_deploy_marker(tmp_path):
     assert marker["host"] == "10.0.0.5"
     assert marker["images"] == {"prometheus": "prom/prometheus:v2.53.0",
                                 "grafana": "grafana/grafana:latest"}
+    assert marker["containers"] == {"prometheus": "prometheus_server",
+                                   "grafana": "grafana_server"}
     assert marker["ports"] == {"prometheus": 9090, "grafana": 3000}
     assert marker["vllm_targets"] == ["10.0.1.9:8000"]
     assert marker["deployed_at"] and marker["tool_version"]
@@ -311,8 +348,10 @@ def test_pipeline_staged_prometheus_targets_and_compose(tmp_path):
     services = compose["services"]
     assert services["prometheus"]["image"] == "prom/prometheus:v2.53.0"
     assert services["prometheus"]["ports"] == ["19090:9090"]
+    assert services["prometheus"]["container_name"] == "prometheus_server"
     assert services["grafana"]["image"] == "grafana/grafana:latest"
     assert services["grafana"]["ports"] == ["13000:3000"]
+    assert services["grafana"]["container_name"] == "grafana_server"
     # Prometheus 启动参数含数据保留上限 (时间/容量先到为准)
     command = services["prometheus"]["command"]
     assert "--config.file=/etc/prometheus/prometheus.yml" in command
