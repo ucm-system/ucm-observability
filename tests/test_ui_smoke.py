@@ -341,6 +341,28 @@ def test_config_load_restores_custom_dashboards(app, tmp_path, no_dialogs):
     assert "冒烟面板" in app.lst_dashboards.get(0)
 
 
+def test_container_names_config_roundtrip_and_collect(app, tmp_path, no_dialogs):
+    """容器名 (高级): 输入/持久化往返, 收集时空值回退内置默认."""
+    app.var_container_prom.set("ucmobs2-prometheus")
+    app.var_container_graf.set("")
+    app._save_config()
+    app.var_container_prom.set("")
+    app.var_container_graf.set("junk")
+
+    app._load_saved_config()
+    assert app.var_container_prom.get() == "ucmobs2-prometheus"
+    assert app.var_container_graf.get() == "junk"   # 未保存的值不变
+
+    app.var_container_prom.set("")
+    app.var_container_graf.set("")
+    config = app._collect_config()
+    assert config.prometheus_container == "prometheus_server"   # 空回退默认
+    assert config.grafana_container == "grafana_server"
+    app.var_container_prom.set("ucmobs2-prometheus")
+    config = app._collect_config()
+    assert config.prometheus_container == "ucmobs2-prometheus"
+
+
 # ------------------------------------------------------------ 部署目录信息
 
 

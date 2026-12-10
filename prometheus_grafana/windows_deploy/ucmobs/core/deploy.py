@@ -32,6 +32,13 @@ from .docker import (DEPLOYMENT_MARKER, DockerError, DockerOps, excerpt,
 
 TARGET_RE = re.compile(r"^(\[[0-9a-fA-F:]+\]|[\w.-]+):(\d+)$")
 
+# Docker 容器名: 字母/数字开头, 其后可为 字母 数字 下划线 点 连字符
+CONTAINER_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+
+# 容器名缺省值 (与 compose 模板一致; DeployConfig 字段为空时回退)
+DEFAULT_CONTAINERS = {"prometheus": "prometheus_server",
+                      "grafana": "grafana_server"}
+
 MAX_IMAGE_ATTEMPTS = 3
 
 # 部署目录所在磁盘剩余空间低于该值 (MB) 时提示用户确认
@@ -117,6 +124,11 @@ class DeployConfig:
     grafana_image: str = "grafana/grafana:latest"
     prometheus_port: int = 9090
     grafana_port: int = 3000
+    # 容器名 (docker 容器名全主机唯一): 默认沿用模板内置名; 同机部署第二套
+    # 监控栈时改容器名避开与第一套的冲突 (否则 compose up 报
+    # "The container name ... is already in use")
+    prometheus_container: str = "prometheus_server"
+    grafana_container: str = "grafana_server"
     vllm_targets: List[str] = field(default_factory=list)
     deploy_dir: str = "~/ucm-observability"
     custom_dashboards: List[str] = field(default_factory=list)
@@ -237,6 +249,13 @@ class DeployPipeline:
             "prometheus": normalize_image(self.config.prometheus_image),
             "grafana": normalize_image(self.config.grafana_image),
         }
+        # 容器名: 空值回退默认 (与模板内置名一致), 去空白
+        self._containers = {
+            "prometheus": (self.config.prometheus_container or "").strip()
+                          or DEFAULT_CONTAINERS["prometheus"],
+            "grafana": (self.config.grafana_container or "").strip()
+                       or DEFAULT_CONTAINERS["grafana"],
+        }
         aborting = False
         cancelled = False
         failure: Optional[Exception] = None
@@ -315,6 +334,13 @@ class DeployPipeline:
                            ("Grafana", config.grafana_port)):
             if not (1 <= int(port) <= 65535):
                 raise DeployFailed("%s 端口无效: %s" % (name, port))
+        for name, cname in (("Prometheus", config.prometheus_container),
+                            ("Grafana", config.grafana_container)):
+            cname = (cname or "").strip()
+            if not CONTAINER_NAME_RE.match(cname):
+                raise DeployFailed(
+                    "%s 容器名无效: %r (须以字母/数字开头, 只含 字母 数字 _ . -)"
+                    % (name, cname))
         if not config.vllm_targets:
             raise DeployFailed("请至少填写一个 vLLM 服务地址 (host:port)")
         for image in (config.prometheus_image, config.grafana_image):
@@ -355,7 +381,9 @@ class DeployPipeline:
         free_mb = self._check_disk(step)
         self._check_fs_type(step)
         ports = (self.config.prometheus_port, self.config.grafana_port)
-        conflicts = self.docker.port_conflicts(ports)
+        # own_dir=self._remote_dir: 只豁免本部署目录容器的端口 —
+        # 其它容器(含同机另一套监控栈)占用的端口必须确认, 不能放行到 compose up 才炸
+        conflicts = self.docker.port_conflicts(ports, own_dir=self._remote_dir)
         if conflicts:
             self.log(
                 "端口被其他进程占用: %s" % ", ".join(str(p) for p in conflicts),
@@ -734,6 +762,7 @@ class DeployPipeline:
             "remote_dir": self._remote_dir,
             "image_mode": self.config.image_mode,
             "images": dict(self._images),
+            "containers": dict(self._containers),
             "ports": {"prometheus": int(self.config.prometheus_port),
                       "grafana": int(self.config.grafana_port)},
             "vllm_targets": list(self.config.vllm_targets),
@@ -781,6 +810,9 @@ class DeployPipeline:
                 continue
             if image:
                 service["image"] = image
+            # 容器名可配置: docker 容器名全主机唯一, 同机第二套栈必须改名,
+            # 否则 compose up 报 "The container name ... is already in use"
+            service["container_name"] = self._containers[svc]
             service["ports"] = [ports[svc]]
             service["restart"] = "unless-stopped"
             if svc == "prometheus":

@@ -459,12 +459,15 @@ def test_load_tar_diffid_error_passed_through(tmp_path):
 
 
 def test_find_deployments_from_container_labels():
-    """容器名 + compose working_dir 标签定位部署目录与容器状态."""
+    """compose 容器 + working_dir 标签定位部署目录与容器状态.
+
+    ps 命令带 --filter label=com.docker.compose.project: 非 compose 容器
+    (如手动 docker run 的 nginx) 不会出现在输出里, 这里只模拟 compose 容器.
+    """
     handlers = {
         "docker ps -a": FakeExec(out=(
             "prometheus_server|prom/prometheus:v3.13.0|Up 2 hours\n"
-            "grafana_server|grafana/grafana:11.6.0|Up 2 hours\n"
-            "nginx-proxy|nginx:latest|Exited (0) 3 hours ago\n")),
+            "grafana_server|grafana/grafana:11.6.0|Up 2 hours\n")),
         "docker inspect": FakeExec(out=(
             "map[com.docker.compose.project:ucm-observability "
             "com.docker.compose.project.working_dir:/data/ucm-observability]\n")),
@@ -477,8 +480,44 @@ def test_find_deployments_from_container_labels():
     assert set(item["services"]) == {"prometheus_server", "grafana_server"}
     assert item["services"]["grafana_server"]["image"] == "grafana/grafana:11.6.0"
     assert item["services"]["prometheus_server"]["status"] == "Up 2 hours"
-    # 每个本工具容器各 inspect 一次; 其它容器 (nginx-proxy) 不查
+    # 每个 compose 容器各 inspect 一次取 working_dir
     assert sum(1 for c in client.commands if c.startswith("docker inspect")) == 2
+
+
+def test_find_deployments_custom_container_names():
+    """容器名自定义 (同机多套栈): 凭标记文件识别, 不依赖容器名."""
+    import json as _json
+    marker = {"schema": "ucmobs-deploy/1", "deployed_at": "2026-12-11 09:00:00",
+              "containers": {"prometheus": "ucmobs2-prometheus",
+                             "grafana": "ucmobs2-grafana"}}
+    handlers = {
+        "docker ps -a": FakeExec(out=(
+            "ucmobs2-prometheus|prom/prometheus:v3.13.0|Up 2 hours\n"
+            "ucmobs2-grafana|grafana/grafana:11.6.0|Up 2 hours\n")),
+        "docker inspect": FakeExec(out=(
+            "map[com.docker.compose.project.working_dir:/data/stack2]\n")),
+        "cat /data/stack2/.ucmobs-deploy.json": FakeExec(out=_json.dumps(marker)),
+    }
+    docker, _ = make_docker(handlers=handlers)
+    items = docker.find_deployments()
+    assert len(items) == 1
+    assert items[0]["dir"] == "/data/stack2"
+    assert items[0]["marker"] == marker
+    assert set(items[0]["services"]) == {"ucmobs2-prometheus", "ucmobs2-grafana"}
+
+
+def test_find_deployments_foreign_compose_project_not_listed():
+    """别人的 compose 项目 (无标记文件, 容器名也非内置默认): 不列出."""
+    handlers = {
+        "docker ps -a": FakeExec(out=(
+            "my-app-web|nginx:latest|Up 2 hours\n"
+            "my-app-db|postgres:16|Up 2 hours\n")),
+        "docker inspect": FakeExec(out=(
+            "map[com.docker.compose.project.working_dir:/opt/my-app]\n")),
+        "cat /opt/my-app/.ucmobs-deploy.json": FakeExec(code=1),
+    }
+    docker, _ = make_docker(handlers=handlers)
+    assert docker.find_deployments() == []
 
 
 def test_find_deployments_marker_and_extra_dirs():
@@ -723,6 +762,30 @@ def test_port_conflicts_ignores_own_containers():
         "docker ps": FakeExec(out="0.0.0.0:9090->9090/tcp\n"),
     })
     assert docker.port_conflicts([9090, 3000, 8000]) == [3000]
+
+
+def test_port_conflicts_own_dir_only_exempts_own_containers():
+    """own_dir 收窄豁免: 别的目录容器占的端口算冲突, 自己目录的豁免.
+
+    (现场 bug: 同机部署第二套监控栈, 第一套容器占的 9090/3000 被"docker
+    端口豁免"放行, 直到 compose up 才报 port is already allocated.)
+    """
+    docker, _ = make_docker(handlers={
+        "ss -ltn": FakeExec(out=(
+            "LISTEN 0 128 0.0.0.0:9090 0.0.0.0:*\n"
+            "LISTEN 0 128 0.0.0.0:3000 0.0.0.0:*\n")),
+        # own_dir 过滤版命令: 只有自己目录 (/data/stack2) 的容器发布 3000
+        "label=com.docker.compose.project.working_dir=/data/stack2": FakeExec(
+            out="0.0.0.0:3000->3000/tcp\n"),
+    })
+    # 9090 属另一套栈 (第一套) -> 冲突; 3000 是自己目录容器 -> 豁免
+    assert docker.port_conflicts([9090, 3000], own_dir="/data/stack2") == [9090]
+    # 不带 own_dir: 全部 docker 容器端口豁免 (兼容旧行为)
+    docker2, _ = make_docker(handlers={
+        "ss -ltn": FakeExec(out="LISTEN 0 128 0.0.0.0:9090 0.0.0.0:*\n"),
+        "docker ps": FakeExec(out="0.0.0.0:9090->9090/tcp\n"),
+    })
+    assert docker2.port_conflicts([9090]) == []
 
 
 def test_port_conflicts_none_when_free():
