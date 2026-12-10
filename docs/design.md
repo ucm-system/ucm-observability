@@ -117,10 +117,14 @@ class RemoteHost:
 class DockerError(RuntimeError): ...
 
 # 模块级工具: 镜像包元信息
-def peek_tar(local_tar) -> TarPeekInfo(repo_tag, architecture)
+def peek_tar(local_tar) -> TarPeekInfo(repo_tag, architecture, image_id)
     # 读 manifest.json + config; 非 tar 包抛 DockerError (上传前拦截);
-    # 无 manifest 的老格式返回 (None, None) 不阻断
+    # 无 manifest 的老格式返回 (None, None, None) 不阻断;
+    # image_id 从 manifest 的 Config 字段名提取 (老格式 <hex>.json /
+    # OCI blobs/sha256/<hex>), 供与执行机同名镜像做内容比对
 def normalize_arch(arch) -> str|None  # x86_64->amd64, aarch64->arm64 ...
+def same_image_id(a, b) -> bool       # 镜像 ID 等价判定 (容忍 sha256: 前缀 / 短 ID 截断)
+def short_image_id(v) -> str          # 日志展示用短 ID
 
 class DockerOps:
     def __init__(self, host, log=None, cancelled=None): ...
@@ -136,9 +140,13 @@ class DockerOps:
     def pull_image(self, image, on_line=None, on_idle=None,
                    idle_interval=5.0) -> CommandResult   # 退出码 0 为成功
         # 流式输出 + 静默心跳; 远端超时(RemoteError)转为退出码 1 的友好结果(网络不可达提示)
-    def load_tar(self, svc, local_tar, image, remote_dir, on_progress=None) -> None
+    def load_tar(self, svc, local_tar, image, remote_dir, on_progress=None) -> str
         # 上传 tar -> docker load (失败时 docker 原始报错直接透传)
-        # -> image_exists 校验 -> 清理; 不做 sha256 一致性校验 (镜像包可能更新)
+        # -> 判定顺序按"包说了算": 包内 tag == 目标名 -> 目标名 (load 已把
+        #    名字指向包内镜像); 包内为其它名字 -> 包内名 (上层改写 compose,
+        #    绝不因目标名已存在而沿用执行机旧镜像); 包内只有 ID -> docker tag
+        #    重打标签; 输出无法解析时才退回 image_exists 校验; 不做 sha256
+        #    一致性校验 (镜像包可能更新)
     def compose_up(self, remote_dir, on_line=None) -> CommandResult
     def compose_ps(self, remote_dir) -> CommandResult
     def compose_down(self, remote_dir) -> CommandResult
@@ -219,7 +227,15 @@ image_mode == "host" (执行机镜像模式)?
 │                   └─ inspect 失败 ──► 跳过校验
 │                   → 架构比对 (镜像 vs 执行机, 不符弹窗确认) → 直接使用
 └─ 否 ──► 镜像已存在于服务器?
-          ├─ 是 ──► 跳过 (日志: 镜像已存在)
+          ├─ 是 ──► 提供了镜像包 (离线/预选)?
+          │         ├─ 否 ──► 跳过 (日志: 镜像已存在)
+          │         └─ 是 ──► 镜像 ID 比对: 包内 manifest 的 Config 哈希
+          │                   vs 执行机 `docker images --format {{.ID}}`
+          │                   (same_image_id 容忍 sha256: 前缀与短 ID 截断)
+          │                   ├─ 一致 ──► 日志告知, 直接复用执行机镜像 (不上传不导入)
+          │                   └─ 不一致/无法比对 ──► 日志说明差异,
+          │                         按镜像包重新导入 (load 把同名标签指向包内
+          │                         镜像, 旧镜像转为悬空 <none>)
           └─ 否 ──► offline_mode (离线模式)?
                     ├─ 是 ──► offline_tars[svc] 已选?
                     │         ├─ 是 ──► peek_tar 预检 (无效包立即失败, 不上传)
@@ -243,7 +259,7 @@ image_mode == "host" (执行机镜像模式)?
 |---|-----|------|----------|------------------|
 | 1 | connect | 连接执行机 | SSH 连接 + 系统信息 | `正在连接 root@10.0.0.5:22 ...`、`SSH 连接成功` |
 | 2 | env | 检查环境 | docker 版本、compose 检测、CPU 架构(uname -m, 供镜像包比对)、部署目录解析、磁盘剩余空间检查(不足 2GB 需确认)、部署目录文件系统检查(stat -f -c %T; NFS 需确认 — Prometheus 不支持 NFS 存 TSDB, Grafana 建库在 NFS 上可能卡死)、端口占用检测(冲突需确认) | `docker 27.0.3 已安装`、`执行机 CPU 架构: amd64`、`部署目录所在磁盘剩余 78.1GB`、`部署目录文件系统: ext4`、`端口 9090/3000 空闲` |
-| 3 | images | 准备镜像 | 逐服务: 执行机镜像模式=镜像须在执行机上且用途匹配(不 pull 不上传); 已存在跳过; 离线模式用所选包导入(缺包报错, 不 pull); 联网模式预选包兼容导入 / 自动 pull / 失败交互。**架构校验**: 三种路径全覆盖 — 执行机模式与在线路径(已存在/pull 后)用 `docker image inspect` 读镜像实际架构比对, 离线包导入前读包内清单比对, 不符弹窗确认。**用途校验**(执行机模式): `image_kind` 依据 entrypoint/cmd 关键字识别 Prometheus/Grafana, 不匹配直接终止。pull 可见性: 里程碑行进主日志、噪音进度行 5s 节流、静默 5s 心跳提示、行级+静默期取消 | `使用执行机已有镜像: prom/prometheus:v3.13.0`、`[prometheus] 镜像用途校验通过: ...`、`离线模式: 使用本地镜像包 ...`、`prom/prometheus:latest 不存在,开始 docker pull...`、`docker pull 无新输出 15s (下载较慢或网络不可达), 可点 "取消" 中止 ...`、`上传镜像包 45% (120MB/266MB)`、`[grafana] 镜像架构匹配: grafana/grafana:latest (arm64)` |
+| 3 | images | 准备镜像 | 逐服务: 执行机镜像模式=镜像须在执行机上且用途匹配(不 pull 不上传); 已存在且无镜像包则跳过, **有镜像包时比对镜像 ID — 一致才复用执行机镜像(日志告知), 不一致重新导入包覆盖同名标签, 无法比对保守导入**; 离线模式用所选包导入(缺包报错, 不 pull); 联网模式预选包兼容导入 / 自动 pull / 失败交互。**架构校验**: 三种路径全覆盖 — 执行机模式与在线路径(已存在/pull 后)用 `docker image inspect` 读镜像实际架构比对, 离线包导入前读包内清单比对, 不符弹窗确认。**用途校验**(执行机模式): `image_kind` 依据 entrypoint/cmd 关键字识别 Prometheus/Grafana, 不匹配直接终止。pull 可见性: 里程碑行进主日志、噪音进度行 5s 节流、静默 5s 心跳提示、行级+静默期取消 | `使用执行机已有镜像: prom/prometheus:v3.13.0`、`[prometheus] 镜像用途校验通过: ...`、`[grafana] 执行机已有镜像与镜像包不一致 (执行机 ab12cd34ef56, 镜像包 1234567890ab), 将重新导入镜像包覆盖同名标签`、`[prometheus] 执行机已有镜像与镜像包内容一致 (ID ab12cd34ef56), 直接使用执行机已有镜像, 跳过导入`、`离线模式: 使用本地镜像包 ...`、`prom/prometheus:latest 不存在,开始 docker pull...`、`docker pull 无新输出 15s (下载较慢或网络不可达), 可点 "取消" 中止 ...`、`上传镜像包 45% (120MB/266MB)`、`[grafana] 镜像架构匹配: grafana/grafana:latest (arm64)` |
 | 4 | config | 生成配置 | 本地暂存: 按目标生成 prometheus.yml、改写 compose(镜像/端口/持久化/自启/指标保留上限)、收集面板(内置+自定义) | `生成 prometheus.yml: 2 个采集目标`、`面板 7 个: 内置 5 + 自定义 2` |
 | 5 | upload | 上传文件 | 创建并放行数据目录写权限 (chown 给镜像容器内用户, 非 root 登录回退 chmod), SFTP 上传暂存目录(逐文件进度) | `放行数据目录写权限 ...`、`上传 dashboards/grafana_vllm.json` |
 | 6 | start | 启动服务 | `docker compose up -d --force-recreate`(流式输出; 重新部署也强制重建容器 — 应用新上传的 prometheus.yml, 并避开旧容器约 60s 的重启退避窗口) | compose 输出逐行入日志 |

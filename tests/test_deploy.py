@@ -128,17 +128,20 @@ def write_image_tar(tmp_path, name="prom.tar"):
 
 
 def docker_save_tar(tmp_path, name="prom.tar", tag="prom/prometheus:latest",
-                    arch="amd64"):
-    """构造 docker save 形状的镜像包 (manifest.json + config 含 architecture)."""
+                    arch="amd64", config_name="cfg.json"):
+    """构造 docker save 形状的镜像包 (manifest.json + config 含 architecture).
+
+    config_name 用 64 位哈希命名时可被 peek_tar 读出镜像 ID (用于内容比对).
+    """
     import io
     import json
     import tarfile
     path = tmp_path / name
-    manifest = json.dumps([{"Config": "cfg.json", "RepoTags": [tag],
+    manifest = json.dumps([{"Config": config_name, "RepoTags": [tag],
                             "Layers": ["layer/"]}], ensure_ascii=False)
     config = json.dumps({"architecture": arch, "os": "linux"})
     with tarfile.open(str(path), "w") as tar:
-        for fname, data in (("manifest.json", manifest), ("cfg.json", config)):
+        for fname, data in (("manifest.json", manifest), (config_name, config)):
             info = tarfile.TarInfo(fname)
             info.size = len(data.encode("utf-8"))
             tar.addfile(info, io.BytesIO(data.encode("utf-8")))
@@ -607,6 +610,118 @@ def test_pipeline_preselected_offline_tar_used_without_pull(tmp_path):
     assert interaction.asked_choices == []  # 无交互, 全自动
     assert not any("docker pull" in cmd for cmd in client.commands)  # 离线绝不 pull
     assert sum(1 for cmd in client.commands if "docker load" in cmd) == 2
+
+
+def _id_compare_handlers(host_id_out):
+    """镜像 ID 比对场景的应答: ID 查询键必须先于 base 的泛化 docker images 键."""
+    handlers = {
+        "--format '{{.ID}}'": FakeExec(out=host_id_out),
+    }
+    handlers.update(base_handlers())   # 镜像存在 (docker images 非空)
+    handlers.update(_df_handlers(80000))
+    return handlers
+
+
+def test_pipeline_offline_existing_image_same_id_reuses_host(tmp_path):
+    """离线模式 + 执行机已有同名镜像且内容一致 (ID 相同): 日志告知后直接复用."""
+    hex_id = "ab12cd34ef56" * 5 + "aabb"
+    handlers = _id_compare_handlers(hex_id + "\n")
+    sftp = FakeSFTP()
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       image_mode="offline",
+                       offline_tars={
+                           "prometheus": docker_save_tar(
+                               tmp_path, "prom.tar",
+                               config_name="%s.json" % hex_id),
+                           "grafana": docker_save_tar(
+                               tmp_path, "graf.tar", tag="grafana/grafana:latest",
+                               config_name="%s.json" % hex_id)})
+    events = EventRecorder()
+    pipeline, _, client, _ = build_pipeline(handlers=handlers, sftp=sftp,
+                                           config=cfg, events=events)
+    result = pipeline.run()
+    assert result.ok, result.message
+    # 内容一致: 不上传不导入, 直接用执行机镜像
+    assert not any("docker load" in cmd for cmd in client.commands)
+    assert not any(local.endswith(".tar") for local, _r in sftp.puts)
+    assert any("与镜像包内容一致" in m for m, _l in events.logs)
+
+
+def test_pipeline_offline_existing_image_different_id_reloads(tmp_path):
+    """离线模式 + 同名镜像内容不一致 (ID 不同): 必须重新导入包覆盖同名标签.
+
+    现场症状: 用户传了新镜像包, 部署却继续用执行机上的旧镜像 — 旧逻辑只按
+    镜像名判断存在性, 同名旧镜像把导入路径短路了.
+    """
+    host_hex = "ab12cd34ef56" * 5 + "aabb"
+    tar_hex = "1234567890ab" * 5 + "cdcd"
+    handlers = _id_compare_handlers(host_hex + "\n")
+    handlers["images/prom.tar"] = FakeExec(out="Loaded image: prom/prometheus:latest\n")
+    handlers["images/graf.tar"] = FakeExec(out="Loaded image: grafana/grafana:latest\n")
+    sftp = FakeSFTP()
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       image_mode="offline",
+                       offline_tars={
+                           "prometheus": docker_save_tar(
+                               tmp_path, "prom.tar",
+                               config_name="%s.json" % tar_hex),
+                           "grafana": docker_save_tar(
+                               tmp_path, "graf.tar", tag="grafana/grafana:latest",
+                               config_name="%s.json" % tar_hex)})
+    events = EventRecorder()
+    pipeline, _, client, _ = build_pipeline(handlers=handlers, sftp=sftp,
+                                           config=cfg, events=events)
+    result = pipeline.run()
+    assert result.ok, result.message
+    # 不一致: 两个服务都重新上传并导入
+    assert sum(1 for cmd in client.commands if "docker load" in cmd) == 2
+    assert any("与镜像包不一致" in m for m, _l in events.logs)
+
+
+def test_pipeline_offline_existing_image_tar_without_id_loads(tmp_path):
+    """镜像包读不出镜像 ID (老格式 config 命名): 无法比对 -> 保守按包导入."""
+    handlers = base_handlers()   # 存在; ID 查询落进泛化 "docker images" 键 -> 非哈希
+    handlers.update(_df_handlers(80000))
+    handlers["images/prom.tar"] = FakeExec(out="Loaded image: prom/prometheus:latest\n")
+    handlers["images/graf.tar"] = FakeExec(out="Loaded image: grafana/grafana:latest\n")
+    sftp = FakeSFTP()
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       image_mode="offline",
+                       offline_tars={"prometheus": docker_save_tar(tmp_path, "prom.tar"),
+                                     "grafana": docker_save_tar(tmp_path, "graf.tar",
+                                                                tag="grafana/grafana:latest")})
+    events = EventRecorder()
+    pipeline, _, client, _ = build_pipeline(handlers=handlers, sftp=sftp,
+                                           config=cfg, events=events)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert sum(1 for cmd in client.commands if "docker load" in cmd) == 2
+    assert any("无法比对" in m for m, _l in events.logs)
+
+
+def test_pipeline_offline_existing_image_host_id_unavailable_loads(tmp_path):
+    """执行机查不到已有镜像 ID (老 docker/过滤失败): 无法比对 -> 保守按包导入."""
+    tar_hex = "1234567890ab" * 5 + "cdcd"
+    handlers = _id_compare_handlers("")   # --format {{.ID}} 输出为空
+    handlers["images/prom.tar"] = FakeExec(out="Loaded image: prom/prometheus:latest\n")
+    handlers["images/graf.tar"] = FakeExec(out="Loaded image: grafana/grafana:latest\n")
+    sftp = FakeSFTP()
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       image_mode="offline",
+                       offline_tars={
+                           "prometheus": docker_save_tar(
+                               tmp_path, "prom.tar",
+                               config_name="%s.json" % tar_hex),
+                           "grafana": docker_save_tar(
+                               tmp_path, "graf.tar", tag="grafana/grafana:latest",
+                               config_name="%s.json" % tar_hex)})
+    events = EventRecorder()
+    pipeline, _, client, _ = build_pipeline(handlers=handlers, sftp=sftp,
+                                           config=cfg, events=events)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert sum(1 for cmd in client.commands if "docker load" in cmd) == 2
+    assert any("无法比对" in m for m, _l in events.logs)
 
 
 def test_pipeline_offline_mode_without_tar_fails_cleanly(tmp_path):

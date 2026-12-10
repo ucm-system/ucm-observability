@@ -297,12 +297,30 @@ def test_load_tar_image_id_only_gets_tagged(tmp_path):
         FakeExec(code=0),                                   # mkdir
         FakeExec(out="Loaded image ID: sha256:deadbeef\n"),  # load
         FakeExec(code=0),                                   # rm
-        FakeExec(out=""),                                   # image_exists check -> false
         FakeExec(code=0),                                   # docker tag
     ])
     effective = docker.load_tar("grafana", tar, "grafana/grafana:latest", "/remote/images")
     assert effective == "grafana/grafana:latest"
-    assert "docker tag sha256:deadbeef" in client.commands[4]
+    assert "docker tag sha256:deadbeef" in client.commands[3]
+
+
+def test_load_tar_package_name_wins_over_existing_target(tmp_path):
+    """包内 tag 与目标名不同时必须用包内名: 目标名可能仍指向执行机旧镜像.
+
+    (旧逻辑 "image in names or image_exists(image)" 会因目标名存在而返回
+    目标名 -> compose 继续用旧镜像, 用户上传的包形同虚设.)
+    """
+    tar = _write_tar(tmp_path, "off.tar")
+    docker, client = make_docker(execs=[
+        FakeExec(code=0),                                         # mkdir
+        FakeExec(out="Loaded image: prom/prometheus:v2.53.0\n"),  # load
+        FakeExec(code=0),                                         # rm
+    ])
+    effective = docker.load_tar("prometheus", tar, "prom/prometheus:latest",
+                               "/remote/images")
+    assert effective == "prom/prometheus:v2.53.0"
+    # 不查目标名存在性来短路 (那条路径会沿用旧镜像)
+    assert not any("{{.Repository}}" in cmd for cmd in client.commands)
 
 
 def test_load_tar_progress_callback_forwarded(tmp_path):
@@ -323,17 +341,17 @@ def test_load_tar_progress_callback_forwarded(tmp_path):
 
 
 def _docker_save_tar(tmp_path, name="img.tar", tag="prom/prometheus:latest",
-                     arch="amd64", layer_bytes=1024):
+                     arch="amd64", layer_bytes=1024, config_name="cfg.json"):
     """构造 docker save 形状的镜像包 (manifest.json + config)."""
     import io
     import json
     import tarfile
     path = tmp_path / name
-    manifest = json.dumps([{"Config": "cfg.json", "RepoTags": [tag],
+    manifest = json.dumps([{"Config": config_name, "RepoTags": [tag],
                             "Layers": ["layer/"]}], ensure_ascii=False)
     config = json.dumps({"architecture": arch, "os": "linux"})
     with tarfile.open(str(path), "w") as tar:
-        for fname, data in (("manifest.json", manifest), ("cfg.json", config)):
+        for fname, data in (("manifest.json", manifest), (config_name, config)):
             info = tarfile.TarInfo(fname)
             info.size = len(data.encode("utf-8"))
             tar.addfile(info, io.BytesIO(data.encode("utf-8")))
@@ -351,6 +369,34 @@ def test_peek_tar_reads_repo_tag_and_arch(tmp_path):
     info = peek_tar(tar)
     assert info.repo_tag == "grafana/grafana:latest"
     assert info.architecture == "arm64"  # uname 写法归一化
+    assert info.image_id is None         # 非哈希命名的 config 读不出 ID
+
+
+def test_peek_tar_reads_image_id(tmp_path):
+    """manifest 的 Config 字段名即镜像 ID: 老格式 <hex>.json / OCI blobs/sha256/<hex>."""
+    from ucmobs.core.docker import peek_tar
+    hex_id = "ab12cd34ef56" * 5 + "aabb"   # 64 位十六进制
+    legacy = _docker_save_tar(tmp_path, "legacy.tar",
+                              config_name="%s.json" % hex_id)
+    assert peek_tar(legacy).image_id == "sha256:" + hex_id
+    oci = _docker_save_tar(tmp_path, "oci.tar",
+                           config_name="blobs/sha256/%s" % hex_id.upper())
+    assert peek_tar(oci).image_id == "sha256:" + hex_id  # 大写哈希归一化
+
+
+def test_same_image_id_variants():
+    from ucmobs.core.docker import same_image_id, short_image_id
+    full = "sha256:" + "ab12cd34ef56" * 4 + "aabb"
+    assert same_image_id(full, full)
+    assert same_image_id(full, full[len("sha256:"):])          # 无前缀
+    assert same_image_id(full, "ab12cd34ef56")                 # 短 ID 截断
+    assert same_image_id("AB12CD34EF56", full)                 # 大小写
+    assert not same_image_id(full, "sha256:" + "ff" * 32)
+    assert not same_image_id(None, full)
+    assert not same_image_id("", full)
+    assert not same_image_id("abc", "abd")                     # 短且不同
+    assert short_image_id(full) == "ab12cd34ef56"
+    assert short_image_id(None) == "未知"
 
 
 def test_peek_tar_rejects_non_tar(tmp_path):
@@ -372,7 +418,7 @@ def test_peek_tar_tolerates_tar_without_manifest(tmp_path):
         data = b"\0" * 512
         info.size = len(data)
         tar.addfile(info, io.BytesIO(data))
-    assert peek_tar(str(path)) == (None, None)
+    assert peek_tar(str(path)) == (None, None, None)
 
 
 def test_normalize_arch_variants():

@@ -29,6 +29,34 @@ class TarPeekInfo(NamedTuple):
 
     repo_tag: Optional[str]   # 包内镜像名, 如 grafana/grafana:latest
     architecture: Optional[str]  # 如 amd64 / arm64; 无法读取时为 None
+    image_id: Optional[str] = None   # 包内镜像 ID (sha256:<hex>); 老格式读不到为 None
+
+
+def same_image_id(first: Optional[str], second: Optional[str]) -> bool:
+    """判断两个镜像 ID 是否指向同一镜像.
+
+    容忍两种写法差异: `sha256:` 前缀有无, 以及 docker CLI 常见的 12 位短 ID
+    截断 (短 ID 是长 ID 的前缀). 任一为空/过短则视为无法判定, 返回 False.
+    """
+    def _bare(value):
+        value = (value or "").strip().lower()
+        if value.startswith("sha256:"):
+            value = value[len("sha256:"):]
+        return value
+    a, b = _bare(first), _bare(second)
+    if not a or not b:
+        return False
+    if len(a) < len(b):
+        a, b = b, a
+    return len(b) >= 4 and a.startswith(b)
+
+
+def short_image_id(value: Optional[str], length: int = 12) -> str:
+    """镜像 ID 的展示形式 (sha256: 前缀去掉, 截断到 12 位短 ID)."""
+    bare = (value or "").strip().lower()
+    if bare.startswith("sha256:"):
+        bare = bare[len("sha256:"):]
+    return bare[:length] if bare else "未知"
 
 
 def normalize_arch(arch: str) -> Optional[str]:
@@ -50,6 +78,11 @@ def peek_tar(local_tar: str) -> TarPeekInfo:
 
     - manifest.json 缺失或字段缺失时对应项为 None (老格式/非标准包不阻断导入);
     - 文件根本不是 tar 包时抛 DockerError (在上传前拦截, 避免白传 1GB).
+
+    镜像 ID 从 manifest 的 Config 字段名提取 (docker 25+ OCI 格式为
+    "blobs/sha256:<hex>", 老格式为 "<hex>.json") — 用于和执行机上同名
+    镜像做内容比对: 同名不同 ID 时必须重新导入, 否则旧镜像顶着同名标签
+    继续被使用.
     """
     try:
         with tarfile.open(local_tar, "r:*") as tar:
@@ -71,6 +104,13 @@ def peek_tar(local_tar: str) -> TarPeekInfo:
                     config_name = entry.get("Config")
                 except Exception:
                     repo_tag = None
+            image_id = None
+            if config_name:
+                stem = config_name.rsplit("/", 1)[-1]
+                if stem.endswith(".json"):
+                    stem = stem[:-len(".json")]
+                if re.fullmatch(r"[0-9a-fA-F]{64}", stem):
+                    image_id = "sha256:" + stem.lower()
             architecture = None
             if config_name:
                 for member in tar.getmembers():
@@ -85,7 +125,8 @@ def peek_tar(local_tar: str) -> TarPeekInfo:
                                 architecture = None
                             break
             return TarPeekInfo(repo_tag=repo_tag,
-                                architecture=normalize_arch(architecture))
+                                architecture=normalize_arch(architecture),
+                                image_id=image_id)
     except DockerError:
         raise
     except (tarfile.ReadError, tarfile.CompressionError, OSError) as exc:
@@ -344,7 +385,11 @@ class DockerOps:
         names = re.findall(r"Loaded image: (\S+)", result.out)
         ids = re.findall(r"Loaded image ID: (\S+)", result.out)
 
-        if image in names or self.image_exists(image):
+        # 判定顺序按"包说了算"优先: 包内 tag 与目标名一致时, docker load 已把
+        # 目标名指向刚导入的镜像, 返回目标名安全; 包内是其它名字时必须用包内
+        # 名 — 不能因目标名在执行机上已存在就返回它 (旧镜像顶着同名标签,
+        # 部署就会继续用旧镜像, 用户上传的包等于白传).
+        if image in names:
             self.log("镜像导入成功: %s" % image, "ok")
             return image
         if names:
@@ -355,10 +400,17 @@ class DockerOps:
             )
             return effective
         if ids:
+            # 包内只有镜像 ID (未打 tag 的包): 重打标签, 目标名指向刚导入的镜像
             tag_result = self.host.run("docker tag %s %s" % (shlex.quote(ids[0]), shlex.quote(image)))
             if tag_result.code == 0:
                 self.log("镜像已重打标签为 %s" % image, "ok")
                 return image
+        if self.image_exists(image):
+            # docker load 输出无法解析 (老版本输出差异): 包内 tag 与目标名一致时
+            # load 已把目标名指向新镜像, 返回目标名安全; 包内为其它名字时无法
+            # 区分, 保守返回目标名 (上层 _ensure_image 的 ID 比对是兜底)
+            self.log("镜像导入完成, 目标镜像名 %s 可用" % image, "ok")
+            return image
         raise DockerError(
             "docker load 完成, 但未检测到镜像 %s (输出: %s)" % (image, excerpt(result.out))
         )
