@@ -621,6 +621,23 @@ def test_compose_logs_service_filter():
     assert client.commands[0].endswith("logs --tail=80 grafana")
 
 
+def test_compose_restart_runs_in_dir_by_service_name():
+    """增量更新用: 按服务名 (与容器名无关) 重启单个 compose 服务."""
+    docker, client = make_docker(handlers={
+        "restart prometheus": FakeExec(out="prometheus Restarting\n")})
+    result = docker.compose_restart("/data/obs", "prometheus")
+    assert result.code == 0
+    assert client.commands == ["cd /data/obs && docker compose restart prometheus"]
+
+
+def test_compose_restart_uses_standalone_compose_binary():
+    docker, client = make_docker(handlers={
+        "restart prometheus": FakeExec(out="ok\n")})
+    docker.compose_cmd = "docker-compose"
+    docker.compose_restart("/data/obs", "prometheus")
+    assert client.commands[-1] == "cd /data/obs && docker-compose restart prometheus"
+
+
 # ------------------------------------------------------------ 目录
 
 

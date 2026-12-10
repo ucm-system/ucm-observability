@@ -535,6 +535,19 @@ class DockerOps:
             sub += " " + shlex.quote(service)
         return self.host.run(self._in_dir(remote_dir, sub), timeout=120)
 
+    def compose_restart(self, remote_dir: str, service: str,
+                        on_line: Optional[Callable[[str], None]] = None) -> CommandResult:
+        """重启单个 compose 服务 (按服务名, 与容器名无关).
+
+        增量更新采集目标后应用新 prometheus.yml 用; 历史数据在
+        prom-data 持久化卷里, 重启不丢。
+        """
+        self.log("执行 %s restart %s ..." % (self.compose_cmd, service))
+        return self.host.run_stream(
+            self._in_dir(remote_dir, "restart %s" % shlex.quote(service)),
+            timeout=300, on_line=on_line,
+        )
+
     @staticmethod
     def all_containers_up(ps_text: str) -> bool:
         rows = [line for line in (ps_text or "").splitlines() if line.strip()]

@@ -8,9 +8,9 @@ import pytest
 import yaml
 
 from ucmobs.core.deploy import (DeployConfig, DeployEvents, DeployPipeline,
-                                Interaction, UninstallFlow, format_free_mb,
-                                normalize_target, parse_targets,
-                                resolve_deploy_dir)
+                                Interaction, UninstallFlow, UpdateFlow,
+                                format_free_mb, normalize_target,
+                                parse_targets, resolve_deploy_dir)
 from ucmobs.core.docker import DockerOps
 from ucmobs.core.remote import RemoteHost
 
@@ -1368,3 +1368,214 @@ def test_uninstall_uses_standalone_compose_when_plugin_missing():
     commands = "\n".join(client.commands)
     assert "docker-compose down" in commands
     assert "docker compose down" not in commands
+
+
+# ------------------------------------------------------------ 增量更新
+
+
+def _remote_compose_yml(prometheus_port=9090, grafana_port=3000,
+                        prom_container="prometheus_server",
+                        graf_container="grafana_server"):
+    return yaml.safe_dump({
+        "services": {
+            "prometheus": {"image": "prom/prometheus:v2.53.0",
+                           "container_name": prom_container,
+                           "ports": ["%d:9090" % prometheus_port]},
+            "grafana": {"image": "grafana/grafana:11.6.0",
+                        "container_name": graf_container,
+                        "ports": ["%d:3000" % grafana_port]},
+        }}, sort_keys=False)
+
+
+def _remote_prometheus_yml(targets):
+    return yaml.safe_dump({
+        "global": {"scrape_interval": "5s"},
+        "scrape_configs": [
+            {"job_name": "vllm" if i == 1 else "vllm-%d" % i,
+             "static_configs": [{"targets": [t]}]}
+            for i, t in enumerate(targets, start=1)],
+    }, sort_keys=False)
+
+
+def _update_handlers(prom_targets=("10.0.1.9:8000",), marker=None,
+                     compose_text=None, deploy_dir="/data/obs"):
+    """UpdateFlow 所需的命令应答 (现有部署: compose + prometheus.yml)."""
+    handlers = {
+        "echo $HOME": FakeExec(out="/root\n"),
+        "cat %s/docker-compose.yaml" % deploy_dir: FakeExec(
+            out=compose_text or _remote_compose_yml()),
+        "cat %s/prometheus.yml" % deploy_dir: FakeExec(
+            out=_remote_prometheus_yml(list(prom_targets))),
+        "cat %s/.ucmobs-deploy.json" % deploy_dir: (
+            FakeExec(code=1) if marker is None else FakeExec(
+                out=json.dumps(marker))),
+        "docker compose version": FakeExec(out="Docker Compose version v2.29\n"),
+        "restart prometheus": FakeExec(out="prometheus Restarting\n"),
+    }
+    return handlers
+
+
+def build_update_flow(handlers=None, sftp=None, config=None, events=None,
+                      cancel=None):
+    client = FakeSSHClient(handlers=handlers, sftp=sftp)
+    host = RemoteHost(client_factory=lambda *args: client)
+    docker = DockerOps(host)
+    cfg = config or DeployConfig(host="10.0.0.5", deploy_dir="/data/obs",
+                                  vllm_targets=["10.0.3.9:8000"])
+    flow = UpdateFlow(host, docker, cfg, events or EventRecorder(), cancel=cancel)
+    return flow, host, client, docker
+
+
+def test_update_adds_targets_and_dashboards(tmp_path):
+    """增量更新 happy path: 读回现有目标合并 + 上传面板 + 重启 prometheus."""
+    sftp = FakeSFTP()
+    marker = {"schema": "ucmobs-deploy/1",
+              "deployed_at": "2026-12-01 10:00:00",
+              "images": {"prometheus": "prom/prometheus:v2.53.0",
+                         "grafana": "grafana/grafana:11.6.0"},
+              "ports": {"prometheus": 19090, "grafana": 13000},
+              "vllm_targets": ["10.0.1.9:8000"]}
+    cfg = DeployConfig(host="10.0.0.5", deploy_dir="/data/obs",
+                       vllm_targets=["10.0.3.9:8000"],
+                       custom_dashboards=[write_custom_dashboard(tmp_path)])
+    events = EventRecorder()
+    flow, _host, client, _docker = build_update_flow(
+        handlers=_update_handlers(marker=marker), sftp=sftp, config=cfg,
+        events=events)
+    result = flow.run()
+    assert result.ok, result.message
+    assert [k for k, _t, _m in events.ends if _t == "error"] == []
+
+    # prometheus.yml = 现有 + 新增 (顺序保留, job 名延续 vllm / vllm-2)
+    updated = yaml.safe_load(sftp.files["/data/obs/prometheus.yml"].decode("utf-8"))
+    targets = [t for job in updated["scrape_configs"]
+               for t in job["static_configs"][0]["targets"]]
+    assert targets == ["10.0.1.9:8000", "10.0.3.9:8000"]
+    assert [job["job_name"] for job in updated["scrape_configs"]] == ["vllm", "vllm-2"]
+
+    # 面板上传到部署目录 dashboards/ (Grafana provider 自动加载)
+    assert "/data/obs/dashboards/custom.json" in sftp.files
+
+    # 目标有变化 -> 按 compose 服务名重启 prometheus (与容器名无关)
+    assert any("restart prometheus" in c for c in client.commands)
+
+    # 标记文件更新为合并后的目标 (其余部署信息保留)
+    refreshed = json.loads(sftp.files["/data/obs/.ucmobs-deploy.json"].decode("utf-8"))
+    assert refreshed["vllm_targets"] == ["10.0.1.9:8000", "10.0.3.9:8000"]
+    assert refreshed["deployed_at"] == "2026-12-01 10:00:00"
+    assert refreshed["updated_at"]
+
+    # 结果 URL 用部署记录的端口, 不采信界面输入框的默认端口
+    assert result.grafana_url == "http://10.0.0.5:13000"
+    assert result.prometheus_url == "http://10.0.0.5:19090"
+    assert result.remote_dir == "/data/obs"
+
+
+def test_update_skips_existing_targets_without_restart(tmp_path):
+    """填的目标已存在: 不重写 prometheus.yml、不重启, 标记仍刷新."""
+    sftp = FakeSFTP()
+    cfg = DeployConfig(host="10.0.0.5", deploy_dir="/data/obs",
+                       vllm_targets=["10.0.1.9:8000"])   # 与现有相同
+    events = EventRecorder()
+    flow, _host, client, _docker = build_update_flow(
+        handlers=_update_handlers(), sftp=sftp, config=cfg, events=events)
+    result = flow.run()
+    assert result.ok, result.message
+    assert events.step_message("targets") == "无新增采集目标"
+    assert "/data/obs/prometheus.yml" not in sftp.files      # 未重写
+    assert not any("restart" in c for c in client.commands)  # 未重启
+    refreshed = json.loads(sftp.files["/data/obs/.ucmobs-deploy.json"].decode("utf-8"))
+    assert refreshed["vllm_targets"] == ["10.0.1.9:8000"]
+
+
+def test_update_dashboards_only_no_prometheus_restart(tmp_path):
+    """只加面板: 上传到 dashboards/ 即可 (provider 自动加载), 不动 prometheus."""
+    sftp = FakeSFTP()
+    cfg = DeployConfig(host="10.0.0.5", deploy_dir="/data/obs",
+                       vllm_targets=[],
+                       custom_dashboards=[write_custom_dashboard(tmp_path)])
+    flow, _host, client, _docker = build_update_flow(
+        handlers=_update_handlers(), sftp=sftp, config=cfg)
+    result = flow.run()
+    assert result.ok, result.message
+    assert "/data/obs/dashboards/custom.json" in sftp.files
+    assert "/data/obs/prometheus.yml" not in sftp.files
+    assert not any("restart" in c for c in client.commands)
+
+
+def test_update_rejects_directory_without_deployment(tmp_path):
+    """目录不是已部署的监控栈 (无 compose): check 步失败, 其后跳过."""
+    handlers = _update_handlers()
+    handlers["cat /data/obs/docker-compose.yaml"] = FakeExec(code=1,
+                                                            err="No such file")
+    cfg = DeployConfig(host="10.0.0.5", deploy_dir="/data/obs",
+                       vllm_targets=["10.0.3.9:8000"])
+    events = EventRecorder()
+    flow, _h, _c, _d = build_update_flow(handlers=handlers, config=cfg,
+                                         events=events)
+    result = flow.run()
+    assert not result.ok
+    assert "不是已部署的监控栈" in result.message
+    assert events.status_of("check") == "error"
+    assert events.status_of("targets") == "skip"
+
+
+def test_update_builds_marker_for_legacy_deployment(tmp_path):
+    """旧部署 (无标记文件): 从远端 compose 补建标记, 探测/卸载有据可查."""
+    sftp = FakeSFTP()
+    cfg = DeployConfig(host="10.0.0.5", deploy_dir="/data/obs",
+                       vllm_targets=["10.0.3.9:8000"])
+    flow, _h, _c, _d = build_update_flow(
+        handlers=_update_handlers(compose_text=_remote_compose_yml(
+            prometheus_port=19090, grafana_port=13000,
+            prom_container="obs2-prometheus", graf_container="obs2-grafana")),
+        sftp=sftp, config=cfg)
+    result = flow.run()
+    assert result.ok, result.message
+    marker = json.loads(sftp.files["/data/obs/.ucmobs-deploy.json"].decode("utf-8"))
+    assert marker["schema"] == "ucmobs-deploy/1"
+    assert marker["images"] == {"prometheus": "prom/prometheus:v2.53.0",
+                                "grafana": "grafana/grafana:11.6.0"}
+    assert marker["containers"] == {"prometheus": "obs2-prometheus",
+                                    "grafana": "obs2-grafana"}
+    assert marker["ports"] == {"prometheus": 19090, "grafana": 13000}
+    assert marker["vllm_targets"] == ["10.0.1.9:8000", "10.0.3.9:8000"]
+    # URL 用从 compose 解析出的端口 (旧部署端口可能非默认)
+    assert result.grafana_url == "http://10.0.0.5:13000"
+
+
+def test_update_requires_new_target_or_dashboard():
+    """既无新目标也无面板: 校验失败, 不连 SSH."""
+    cfg = DeployConfig(host="10.0.0.5", deploy_dir="/data/obs",
+                       vllm_targets=[])
+    flow, _h, client, _d = build_update_flow(config=cfg)
+    result = flow.run()
+    assert not result.ok
+    assert "请先填写" in result.message
+    assert client.commands == []
+
+
+def test_update_rejects_invalid_target():
+    """非法目标格式: 校验失败, 不连 SSH."""
+    cfg = DeployConfig(host="10.0.0.5", deploy_dir="/data/obs",
+                       vllm_targets=["not a target"])
+    flow, _h, client, _d = build_update_flow(config=cfg)
+    result = flow.run()
+    assert not result.ok
+    assert "格式不正确" in result.message
+    assert client.commands == []
+
+
+def test_update_cancel_before_start_marks_cancelled():
+    """开始前取消: 当前步骤报取消, 其后跳过, 结果 cancelled 语义."""
+    cfg = DeployConfig(host="10.0.0.5", deploy_dir="/data/obs",
+                       vllm_targets=["10.0.3.9:8000"])
+    events = EventRecorder()
+    flow, _h, _c, _d = build_update_flow(handlers=_update_handlers(),
+                                         config=cfg, events=events,
+                                         cancel=lambda: True)
+    result = flow.run()
+    assert not result.ok
+    assert result.message == "更新已取消"
+    assert events.status_of("connect") == "error"
+    assert events.status_of("check") == "skip"

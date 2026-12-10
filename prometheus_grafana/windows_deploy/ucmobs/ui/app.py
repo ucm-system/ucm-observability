@@ -23,8 +23,9 @@ import tkinter as tk
 
 from ..core.dashboards import validate_dashboard_file
 from ..core.deploy import (DeployConfig, DeployEvents, DeployPipeline,
-                           Interaction, UninstallFlow, format_free_mb,
-                           normalize_target, resolve_deploy_dir)
+                           Interaction, UninstallFlow, UpdateFlow,
+                           format_free_mb, normalize_target,
+                           resolve_deploy_dir)
 from ..core.docker import DockerError, DockerOps, peek_tar
 from ..core.remote import RemoteHost
 from ..resources import compose_defaults
@@ -516,6 +517,9 @@ class DeployApp(tk.Tk):
         self.btn_open = ttk.Button(actions, text="打开 Grafana 面板",
                                    command=self._on_open_grafana, state="disabled")
         self.btn_open.pack(side="left", padx=(8, 0))
+        self.btn_update = ttk.Button(actions, text="增量更新…",
+                                    command=self._on_update)
+        self.btn_update.pack(side="left", padx=(8, 0))
         self.btn_uninstall = ttk.Button(actions, text="卸载…", command=self._on_uninstall)
         self.btn_uninstall.pack(side="left", padx=(8, 0))
         self.btn_deployed = ttk.Button(actions, text="查看已部署…",
@@ -589,6 +593,7 @@ class DeployApp(tk.Tk):
         def _apply():
             state = "disabled" if busy else "normal"
             self.btn_deploy.config(state=state)
+            self.btn_update.config(state=state)
             self.btn_uninstall.config(state=state)
             self.btn_deployed.config(state=state)
             self.btn_connect.config(state=state)
@@ -1328,6 +1333,76 @@ class DeployApp(tk.Tk):
                           on_use_dir=_use_dir)
 
     # ------------------------------------------------------------ 卸载
+
+    def _on_update(self):
+        """在已有部署上增量更新: 追加 vLLM 目标 + 上传面板, 不重建容器."""
+        if self.busy:
+            return
+        try:
+            config = self._collect_config()
+        except ValueError as exc:
+            messagebox.showerror("配置有误", str(exc))
+            return
+        # 末行留空的输入框会产生 "" 目标 (normalize_target 空白容忍), 不算要追加的内容
+        config.vllm_targets = [t for t in config.vllm_targets if t]
+        if not config.host or not config.username:
+            messagebox.showerror("缺少信息", "请填写执行机主机地址和用户名")
+            return
+        if not (config.deploy_dir or "").strip():
+            messagebox.showerror(
+                "缺少信息", "请填写要更新的部署目录\n(可用 \"查看已部署…\" 把已有部署的目录载入界面)")
+            return
+        if not config.vllm_targets and not config.custom_dashboards:
+            messagebox.showerror(
+                "没有可更新的内容",
+                "请先在界面填写要追加的 vLLM 服务地址, 或添加自定义面板 JSON 文件")
+            return
+        parts = []
+        if config.vllm_targets:
+            parts.append("追加监控目标: %s" % ", ".join(config.vllm_targets))
+        if config.custom_dashboards:
+            parts.append("上传面板: %d 个" % len(config.custom_dashboards))
+        if not messagebox.askyesno(
+                "确认增量更新",
+                "将在现有部署上增量更新 (不重建容器, 已有面板与历史数据保留):\n"
+                "部署目录: %s\n%s\n采集目标有变化时会重启 Prometheus 容器 (数秒中断)。\n\n是否继续?"
+                % (config.deploy_dir, "\n".join(parts))):
+            return
+        self._save_config()
+        self.cancel_event.clear()
+        self._set_busy(True)
+        self.step_panel.set_steps(UpdateFlow.STEPS)
+        self.log("==== 增量更新 ====")
+        self.log("更新部署目录: %s" % config.deploy_dir)
+        threading.Thread(target=self._worker_update, args=(config,),
+                         daemon=True).start()
+
+    def _worker_update(self, config):
+        try:
+            if not self._ensure_deps():
+                return
+            events = UiEvents(self)
+            docker = DockerOps(self.remote, log=events.on_log,
+                                cancelled=self.cancel_event.is_set)
+            flow = UpdateFlow(self.remote, docker, config, events,
+                              cancel=self.cancel_event.is_set)
+            result = flow.run()
+            if result.ok:
+                self.post(setattr, self, "grafana_url", result.grafana_url)
+                self.post(self.btn_open.config, {"state": "normal"})
+                self.log("Grafana 面板地址: %s (账号 admin / admin)" % result.grafana_url, "ok")
+                self.set_status("增量更新完成")
+                self.notify("增量更新完成",
+                            "面板与采集目标已应用到现有部署:\n%s" % result.remote_dir)
+                self.step_panel.set_steps(DeployPipeline.STEPS)
+            else:
+                self.set_status("增量更新失败")
+                self.notify("增量更新失败", result.message, "error")
+        except Exception as exc:  # noqa: BLE001
+            self.log("增量更新异常: %s" % exc, "error")
+            self.log(traceback.format_exc(), "error")
+        finally:
+            self._set_busy(False)
 
     def _on_uninstall(self):
         """卸载界面当前配置的部署目录 (传统入口)."""
