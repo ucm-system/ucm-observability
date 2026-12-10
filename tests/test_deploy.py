@@ -241,6 +241,7 @@ def test_pipeline_happy_path_all_steps_and_events():
     # 上传了完整部署文件
     remote_files = sorted(sftp.files)
     assert remote_files == [
+        "/root/ucm-observability/.ucmobs-deploy.json",
         "/root/ucm-observability/dashboards/grafana_connector.json",
         "/root/ucm-observability/dashboards/grafana_numeric_summary.json",
         "/root/ucm-observability/dashboards/grafana_request_status.json",
@@ -256,6 +257,30 @@ def test_pipeline_happy_path_all_steps_and_events():
     assert any("==== 步骤 1/8: 连接执行机 ====" in m for m, _l in events.logs)
     assert any("部署成功!" in m and lvl == "ok" for m, lvl in events.logs)
     assert any("Grafana 面板" in m for m, _l in events.logs)
+
+
+def test_pipeline_writes_deploy_marker(tmp_path):
+    """部署时在部署目录写入标记文件 (供日后探测/展示/卸载), 不含敏感信息."""
+    sftp = FakeSFTP()
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       prometheus_image="prom/prometheus:v2.53.0",
+                       deploy_dir="/data/obs")
+    pipeline, _, _, _ = build_pipeline(handlers=base_handlers(), sftp=sftp,
+                                       config=cfg)
+    result = pipeline.run()
+    assert result.ok, result.message
+
+    raw = sftp.files["/data/obs/.ucmobs-deploy.json"].decode("utf-8")
+    marker = json.loads(raw)
+    assert marker["schema"] == "ucmobs-deploy/1"
+    assert marker["remote_dir"] == "/data/obs"
+    assert marker["host"] == "10.0.0.5"
+    assert marker["images"] == {"prometheus": "prom/prometheus:v2.53.0",
+                                "grafana": "grafana/grafana:latest"}
+    assert marker["ports"] == {"prometheus": 9090, "grafana": 3000}
+    assert marker["vllm_targets"] == ["10.0.1.9:8000"]
+    assert marker["deployed_at"] and marker["tool_version"]
+    assert "password" not in raw.lower()   # 绝不落密码等敏感信息
 
 
 def test_pipeline_staged_prometheus_targets_and_compose(tmp_path):

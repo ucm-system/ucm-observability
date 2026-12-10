@@ -24,6 +24,13 @@ class DockerError(RuntimeError):
     """Docker 操作失败."""
 
 
+# 部署标记文件 (部署时写入部署目录, 供日后探测/展示/卸载 — find_deployments)
+DEPLOYMENT_MARKER = ".ucmobs-deploy.json"
+
+# 本工具部署的容器名 (与 compose 模板一致, 探测已部署服务用)
+SERVICE_CONTAINERS = ("prometheus_server", "grafana_server")
+
+
 class TarPeekInfo(NamedTuple):
     """docker save 镜像包的元信息 (peek_tar 返回)."""
 
@@ -322,6 +329,73 @@ class DockerOps:
         if result.code != 0:
             return None
         return result.out.strip().splitlines()[0] if result.out.strip() else None
+
+    def read_deploy_marker(self, remote_dir: str) -> Optional[dict]:
+        """读取部署目录中的部署标记文件 (部署信息); 无/损坏返回 None."""
+        path = remote_dir.rstrip("/") + "/" + DEPLOYMENT_MARKER
+        result = self.host.run("cat %s" % shlex.quote(path))
+        if result.code != 0 or not result.out.strip():
+            return None
+        try:
+            data = json.loads(result.out)
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _container_compose_dir(self, container: str) -> Optional[str]:
+        """读容器的 compose working_dir 标签 (部署目录); 无标签/失败返回 None."""
+        result = self.host.run(
+            "docker inspect --format '{{.Config.Labels}}' %s"
+            % shlex.quote(container))
+        if result.code != 0:
+            return None
+        match = re.search(
+            r"com\.docker\.compose\.project\.working_dir:([^\s\]]+)",
+            result.out or "")
+        return match.group(1) if match else None
+
+    def find_deployments(self, extra_dirs: Iterable[str] = ()) -> List[dict]:
+        """探测执行机上由本工具部署的监控栈.
+
+        依据: ① 容器名 (prometheus_server / grafana_server) + 容器的 compose
+        working_dir 标签定位部署目录 — 覆盖程序退出后重新打开的场景, 不依赖
+        本地记忆; ② 部署目录中的标记文件 .ucmobs-deploy.json (本工具新版本
+        部署时写入; 老部署无标记, 仍可通过容器识别). extra_dirs 额外探查
+        (如界面当前配置的目录) — 覆盖容器已被删但目录/数据残留的情况.
+
+        返回 [{dir: str|None, services: {name: {image, status}}, marker: dict|None}],
+        按目录排序; 无 dir 的记录表示容器缺少 compose 标签 (无法定位目录,
+        不能通过本工具卸载, 仅展示).
+        """
+        found: dict = {}
+        ps = self.host.run("docker ps -a --format '{{.Names}}|{{.Image}}|{{.Status}}'")
+        if ps.code == 0:
+            for line in (ps.out or "").splitlines():
+                parts = [p.strip() for p in line.split("|")]
+                if len(parts) != 3 or parts[0] not in SERVICE_CONTAINERS:
+                    continue
+                name, image, status = parts
+                workdir = self._container_compose_dir(name)
+                record = found.get(workdir or "")
+                if record is None:
+                    record = {"dir": workdir, "services": {}, "marker": None}
+                    found[workdir or ""] = record
+                record["services"][name] = {"image": image, "status": status}
+        for extra in extra_dirs:
+            extra = (extra or "").strip().rstrip("/")
+            if not extra or extra in found:
+                continue
+            found[extra] = {"dir": extra, "services": {}, "marker": None}
+        deployments = []
+        for record in found.values():
+            if record["dir"] is not None:
+                record["marker"] = self.read_deploy_marker(record["dir"])
+                if not record["marker"] and not record["services"]:
+                    # 目录既无容器也无标记: 不是本工具的部署, 不列出
+                    continue
+            deployments.append(record)
+        deployments.sort(key=lambda r: (r["dir"] is None, r["dir"] or ""))
+        return deployments
 
     def pull_image(self, image: str,
                    on_line: Optional[Callable[[str], None]] = None,

@@ -28,7 +28,7 @@ from ..core.deploy import (DeployConfig, DeployEvents, DeployPipeline,
 from ..core.docker import DockerError, DockerOps, peek_tar
 from ..core.remote import RemoteHost
 from ..resources import compose_defaults
-from .browse import HostImagePicker, RemoteDirBrowser
+from .browse import DeploymentsDialog, HostImagePicker, RemoteDirBrowser
 
 try:
     import paramiko  # noqa: F401
@@ -62,23 +62,28 @@ LOG_TAGS = {
 
 
 class UiEvents(DeployEvents):
-    """把流水线事件投递到 UI (线程安全: 全部经 after)."""
+    """把流水线事件投递到 UI (线程安全: 全部经 post/set_status 的单层 after).
+
+    注意状态栏只能经单层 after 写入: 若这里 post(app.set_status) 双层排队,
+    步骤文案的二级入队会晚于 worker 收尾 set_status("部署成功"/"卸载完成")
+    的一级入队, 把最终状态盖回步骤文案 (FIFO 按入队而非发起时间).
+    """
 
     def __init__(self, app: "DeployApp"):
         self.app = app
 
     def on_step_start(self, step):
         self.app.post(self.app.step_panel.set_step_status, step.key, "running")
-        self.app.post(self.app.set_status,
-                      "第 %d/%d 步: %s" % (step.index, step.total, step.title))
+        self.app.set_status(
+            "第 %d/%d 步: %s" % (step.index, step.total, step.title))
 
     def on_step_end(self, step, status, message):
         self.app.post(self.app.step_panel.set_step_status, step.key, status, message)
         if status == "ok":
-            self.app.post(self.app.set_status,
-                          "第 %d/%d 步完成: %s" % (step.index, step.total, step.title))
+            self.app.set_status(
+                "第 %d/%d 步完成: %s" % (step.index, step.total, step.title))
         elif status == "error":
-            self.app.post(self.app.set_status, "步骤失败: %s" % step.title)
+            self.app.set_status("步骤失败: %s" % step.title)
 
     def on_progress(self, step, message):
         self.app.post(self.app.step_panel.set_step_detail, step.key, message)
@@ -492,6 +497,9 @@ class DeployApp(tk.Tk):
         self.btn_open.pack(side="left", padx=(8, 0))
         self.btn_uninstall = ttk.Button(actions, text="卸载…", command=self._on_uninstall)
         self.btn_uninstall.pack(side="left", padx=(8, 0))
+        self.btn_deployed = ttk.Button(actions, text="查看已部署…",
+                                       command=self._on_view_deployments)
+        self.btn_deployed.pack(side="left", padx=(8, 0))
         ttk.Button(actions, text="清空日志", command=self._on_clear_log).pack(side="right")
         ttk.Button(actions, text="导出日志…", command=self._on_export_log).pack(side="right", padx=(8, 0))
 
@@ -561,6 +569,7 @@ class DeployApp(tk.Tk):
             state = "disabled" if busy else "normal"
             self.btn_deploy.config(state=state)
             self.btn_uninstall.config(state=state)
+            self.btn_deployed.config(state=state)
             self.btn_connect.config(state=state)
             self.btn_cancel.config(state="normal" if busy else "disabled")
         self.post(_apply)
@@ -769,12 +778,12 @@ class DeployApp(tk.Tk):
             self.post(self.var_conn_state.set, "已连接 %s@%s" % (user, host))
             docker = DockerOps(self.remote, log=self.log)
             version = docker.check_docker()
-            self.post(self.set_status, "已连接 %s@%s (%s)" % (user, host, version))
+            self.set_status("已连接 %s@%s (%s)" % (user, host, version))
             self._refresh_dir_info()
         except Exception as exc:
             self.log("连接失败: %s" % exc, "error")
             self.post(self.var_conn_state.set, "连接失败")
-            self.post(self.set_status, "连接失败")
+            self.set_status("连接失败")
             self.notify("连接失败", str(exc), "error")
 
     def _on_disconnect(self):
@@ -832,7 +841,7 @@ class DeployApp(tk.Tk):
         """后台确保 SSH 连接并解析 home/初始目录, 再回到主线程开对话框."""
         try:
             if not self._ensure_deps():
-                self.post(self.set_status, "依赖缺失")
+                self.set_status("依赖缺失")
                 return
             self._ensure_connection()
             home = DockerOps(self.remote).home_dir()
@@ -840,7 +849,7 @@ class DeployApp(tk.Tk):
             self.post(self._open_dir_browser, home, initial)
         except Exception as exc:
             self.log("无法打开目录浏览: %s" % exc, "error")
-            self.post(self.set_status, "目录浏览失败")
+            self.set_status("目录浏览失败")
             self.notify("无法浏览目录",
                         "连接/浏览执行机目录失败:\n%s\n\n请核对主机地址、端口、"
                         "用户名与密码 (可先点 \"连接测试\")" % exc, "error")
@@ -1004,13 +1013,13 @@ class DeployApp(tk.Tk):
         """后台确保 SSH 连接并列出执行机本地镜像, 回主线程开选择对话框."""
         try:
             if not self._ensure_deps():
-                self.post(self.set_status, "依赖缺失")
+                self.set_status("依赖缺失")
                 return
             self._ensure_connection()
             images = DockerOps(self.remote).list_images()
             if not images:
                 self.log("执行机上没有本地镜像 (docker images 为空)", "warn")
-                self.post(self.set_status, "执行机无可用镜像")
+                self.set_status("执行机无可用镜像")
                 self.post(self.notify, "无可用镜像",
                           "执行机上没有任何本地镜像 (docker images 为空).\n"
                           "请先在执行机上拉取/导入镜像, 或改用联网/离线模式获取镜像",
@@ -1019,7 +1028,7 @@ class DeployApp(tk.Tk):
             self.post(self._open_host_image_picker, svc, images)
         except Exception as exc:
             self.log("无法列出执行机镜像: %s" % exc, "error")
-            self.post(self.set_status, "获取镜像列表失败")
+            self.set_status("获取镜像列表失败")
             self.post(self.notify, "无法选择执行机镜像",
                       "连接执行机或列出镜像失败:\n%s\n\n请核对主机地址、端口、"
                       "用户名与密码 (可先点 \"连接测试\")" % exc, "error")
@@ -1227,20 +1236,93 @@ class DeployApp(tk.Tk):
         self.log("打开浏览器: %s" % self.grafana_url)
         webbrowser.open(self.grafana_url)
 
+    # ------------------------------------------------------------ 已部署服务探测
+
+    def _on_view_deployments(self):
+        """探测执行机上由本工具部署的监控栈 (容器标签 + 部署标记文件)."""
+        if self.busy:
+            return
+        host = self.var_host.get().strip()
+        user = self.var_user.get().strip()
+        if not host or not user:
+            messagebox.showerror("缺少信息", "请先填写执行机主机地址和用户名")
+            return
+        self.set_status("正在探测执行机上的已部署服务...")
+        threading.Thread(target=self._worker_detect_deployments,
+                         daemon=True).start()
+
+    def _worker_detect_deployments(self):
+        """后台确保 SSH 连接并探测已部署服务, 回主线程开查看对话框."""
+        try:
+            if not self._ensure_deps():
+                self.set_status("依赖缺失")
+                return
+            self._ensure_connection()
+            docker = DockerOps(self.remote)
+            self.set_status("正在读取部署信息...")
+            items = docker.find_deployments(
+                extra_dirs=[self._current_remote_dir()])
+            self.post(self._open_deployments_dialog, items)
+        except Exception as exc:  # noqa: BLE001
+            self.log("无法探测已部署服务: %s" % exc, "error")
+            self.set_status("探测已部署服务失败")
+            self.post(self.notify, "无法探测已部署服务",
+                      "连接执行机或读取部署信息失败:\n%s\n\n请核对主机地址、"
+                      "端口、用户名与密码 (可先点 \"连接测试\")" % exc, "error")
+
+    def _open_deployments_dialog(self, items):
+        """主线程打开已部署服务对话框 (连接与探测结果已就绪)."""
+        if self.busy:
+            return
+        if not items:
+            self.set_status("未发现已部署服务")
+            self.log("执行机上没有发现本工具部署的监控栈 "
+                     "(容器 prometheus_server / grafana_server 与部署标记文件均未命中)")
+            self.notify("未发现已部署服务",
+                        "执行机上没有探测到本工具部署的监控栈。\n"
+                        "如需重新部署, 直接填写配置后点 \"开始部署\" 即可。", "warn")
+            return
+
+        def _uninstall(remote_dir):
+            if not self.remote.is_connected():
+                messagebox.showerror("未连接", "请先连接到执行机 (连接测试)")
+                return
+            self._confirm_and_uninstall(remote_dir)
+
+        def _use_dir(remote_dir):
+            self.var_deploy_dir.set(remote_dir)
+            self.set_status("部署目录: %s" % remote_dir)
+            self.log("已载入部署目录: %s (可直接重新部署)" % remote_dir)
+            self._refresh_dir_info_async()
+
+        DeploymentsDialog(self, items=items, on_uninstall=_uninstall,
+                          on_use_dir=_use_dir)
+
     # ------------------------------------------------------------ 卸载
 
     def _on_uninstall(self):
+        """卸载界面当前配置的部署目录 (传统入口)."""
         if self.busy:
             return
         if not self.remote.is_connected():
             messagebox.showerror("未连接", "请先连接到执行机 (连接测试)")
             return
+        self._confirm_and_uninstall(self._current_remote_dir())
+
+    def _confirm_and_uninstall(self, remote_dir):
+        """确认后卸载指定目录的部署 (含目录未知拦截与数据去留询问)."""
+        if self.busy:
+            return
+        if not remote_dir:
+            messagebox.showerror("无法卸载",
+                                 "未能确定该部署的目录 (容器缺少 compose 标签),\n"
+                                 "请在执行机上手动清理容器")
+            return
         if not messagebox.askyesno(
                 "确认卸载",
-                "将在执行机上停止并移除监控栈容器 (自动探测 docker compose / "
-                "docker-compose).\n是否继续?"):
+                "将在执行机上停止并移除 %s 的监控栈容器 (自动探测 docker compose / "
+                "docker-compose).\n是否继续?" % remote_dir):
             return
-        remote_dir = self._current_remote_dir()
         remove_data = messagebox.askyesno(
             "数据目录",
             "是否同时删除部署目录与历史数据 (%s, 含 Prometheus 指标与 Grafana 配置)?\n"

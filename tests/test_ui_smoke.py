@@ -1162,6 +1162,218 @@ def test_host_picker_no_selection_prompted(app):
     assert "请先在列表中选择" in dlg.var_status.get()
 
 
+# ------------------------------------------------------------ 已部署服务探测
+
+
+def test_view_deployments_worker_flow(app, monkeypatch):
+    """查看已部署: 后台探测 (容器标签 + 标记文件) -> 打开对话框."""
+    created = {}
+
+    class StubDialog:
+        def __init__(self, master, items, on_uninstall, on_use_dir, **kw):
+            created["items"] = items
+            created["on_uninstall"] = on_uninstall
+            created["on_use_dir"] = on_use_dir
+
+    monkeypatch.setattr(app_mod, "DeploymentsDialog", StubDialog)
+    monkeypatch.setattr(app_mod.threading, "Thread", _SyncThread)
+    monkeypatch.setattr(app_mod, "paramiko", object())
+    monkeypatch.setattr(app_mod, "yaml", object())
+
+    marker = {"schema": "ucmobs-deploy/1", "deployed_at": "2026-12-10 10:00:00",
+              "images": {"prometheus": "prom/prometheus:v3.13.0"},
+              "ports": {"prometheus": 9090, "grafana": 3000},
+              "vllm_targets": ["10.0.1.9:8000"]}
+    remote, _client = _fake_remote({
+        "echo $HOME": FakeExec(out="/root\n"),
+        "docker ps -a": FakeExec(out=(
+            "prometheus_server|prom/prometheus:v3.13.0|Up 2 hours\n"
+            "grafana_server|grafana/grafana:11.6.0|Up 2 hours\n")),
+        "docker inspect": FakeExec(out=(
+            "map[com.docker.compose.project:ucm-observability "
+            "com.docker.compose.project.working_dir:/data/ucm-observability]\n")),
+        "cat /data/ucm-observability/.ucmobs-deploy.json":
+            FakeExec(out=json.dumps(marker)),
+    })
+    app.remote = remote
+    app.var_host.set("10.0.0.5")
+    app.var_user.set("root")
+
+    app._on_view_deployments()
+    _flush(app)
+
+    assert len(created["items"]) == 1
+    item = created["items"][0]
+    assert item["dir"] == "/data/ucm-observability"
+    assert item["marker"] == marker
+    assert set(item["services"]) == {"prometheus_server", "grafana_server"}
+
+
+def test_view_deployments_requires_host_and_user(app, monkeypatch):
+    errors = []
+    monkeypatch.setattr(app_mod.messagebox, "showerror",
+                        lambda title, msg: errors.append((title, msg)))
+    started = []
+    monkeypatch.setattr(app_mod.threading, "Thread",
+                        lambda target=None, args=(), daemon=None:
+                        started.append(target) or _SyncThread(target, args))
+    app.var_host.set("")
+    app.var_user.set("root")
+    app._on_view_deployments()
+    assert errors and errors[0][0] == "缺少信息"
+    assert started == []
+
+
+def test_view_deployments_empty_notifies(app, monkeypatch):
+    """执行机上什么都没部署: 提示而不打开空对话框."""
+    created = []
+    monkeypatch.setattr(app_mod, "DeploymentsDialog",
+                        lambda *a, **kw: created.append(a))
+    monkeypatch.setattr(app_mod.threading, "Thread", _SyncThread)
+    monkeypatch.setattr(app_mod, "paramiko", object())
+    monkeypatch.setattr(app_mod, "yaml", object())
+    warns = []
+    monkeypatch.setattr(app_mod.messagebox, "showwarning",
+                        lambda title, msg: warns.append((title, msg)))
+    remote, _client = _fake_remote({
+        "echo $HOME": FakeExec(out="/root\n"),
+        "docker ps -a": FakeExec(out=""),
+    })
+    app.remote = remote
+    app.var_host.set("10.0.0.5")
+    app.var_user.set("root")
+    app._on_view_deployments()
+    _flush(app)
+    assert created == []
+    assert warns and warns[0][0] == "未发现已部署服务"
+
+
+def _deployments_dialog(app, items):
+    uninstalled = []
+    used_dirs = []
+    dlg = browse_mod.DeploymentsDialog(
+        app, items=items,
+        on_uninstall=lambda d: uninstalled.append(d),
+        on_use_dir=lambda d: used_dirs.append(d))
+    return dlg, uninstalled, used_dirs
+
+
+def test_deployments_dialog_lists_and_details(app):
+    items = [
+        {"dir": "/data/ucm-observability",
+         "services": {"prometheus_server":
+                      {"image": "prom/prometheus:v3.13.0", "status": "Up 2 hours"},
+                      "grafana_server":
+                      {"image": "grafana/grafana:11.6.0", "status": "Up 2 hours"}},
+         "marker": {"deployed_at": "2026-12-10 10:00:00", "tool_version": "2.0.0",
+                    "images": {"prometheus": "prom/prometheus:v3.13.0"},
+                    "ports": {"prometheus": 9090, "grafana": 3000},
+                    "vllm_targets": ["10.0.1.9:8000"]}},
+        {"dir": None,
+         "services": {"grafana_server":
+                      {"image": "grafana/grafana:latest", "status": "Restarting (139)"}},
+         "marker": None},
+    ]
+    dlg, uninstalled, used = _deployments_dialog(app, items)
+    assert dlg.lst.size() == 2
+    assert "/data/ucm-observability" in dlg.lst.get(0)
+    assert "运行中" in dlg.lst.get(0)
+    assert "(目录未知)" in dlg.lst.get(1)
+    # 默认选中第一条, 详情展示容器与部署信息
+    detail = dlg.txt_detail.get("1.0", "end")
+    assert "prom/prometheus:v3.13.0" in detail
+    assert "2026-12-10 10:00:00" in detail
+    assert "10.0.1.9:8000" in detail
+    # 切到目录未知条目: 详情标注不可卸载原因, 卸载/载入按钮禁用
+    dlg.lst.selection_clear(0, "end")
+    dlg.lst.selection_set(1)
+    dlg._on_select()
+    assert "compose 标签" in dlg.txt_detail.get("1.0", "end")
+    assert str(dlg.btn_uninstall["state"]) == "disabled"
+    assert str(dlg.btn_use_dir["state"]) == "disabled"
+    assert uninstalled == [] and used == []
+    dlg._close()
+
+
+def test_deployments_dialog_uninstall_and_use_dir_callbacks(app):
+    items = [{"dir": "/data/ucm-observability",
+              "services": {}, "marker": {"deployed_at": "x"}}]
+    dlg, uninstalled, _used = _deployments_dialog(app, items)
+    dlg.lst.selection_set(0)
+    dlg._on_uninstall()
+    assert uninstalled == ["/data/ucm-observability"]
+    assert not dlg.winfo_exists()
+
+    dlg2, _un, used = _deployments_dialog(app, items)
+    dlg2.lst.selection_set(0)
+    dlg2._on_use_dir()
+    assert used == ["/data/ucm-observability"]
+
+
+def test_view_deployments_uninstall_targets_detected_dir(app, monkeypatch,
+                                                          no_dialogs):
+    """对话框卸载: 确认后卸载流水线作用于探测到的目录 (非界面输入框的值)."""
+    class StubDialog:
+        def __init__(self, master, items, on_uninstall, on_use_dir, **kw):
+            on_uninstall("/data/ucm-observability")   # 模拟用户点 "卸载此部署…"
+
+    monkeypatch.setattr(app_mod, "DeploymentsDialog", StubDialog)
+    monkeypatch.setattr(app_mod.threading, "Thread", _SyncThread)
+    monkeypatch.setattr(app_mod, "paramiko", object())
+    monkeypatch.setattr(app_mod, "yaml", object())
+    asks = []
+    monkeypatch.setattr(app_mod.messagebox, "askyesno",
+                        lambda title, msg: asks.append((title, msg)) or True)
+    remote, client = _fake_remote({
+        "echo $HOME": FakeExec(out="/root\n"),
+        "docker ps -a": FakeExec(out="prometheus_server|prom/prometheus:latest|Up\n"),
+        "docker inspect": FakeExec(out=(
+            "map[com.docker.compose.project.working_dir:/data/ucm-observability]\n")),
+        "cat /data/ucm-observability/.ucmobs-deploy.json": FakeExec(out="{}"),
+        "test -d": FakeExec(out="yes\n"),
+        "docker compose version": FakeExec(out="Docker Compose version v2.29\n"),
+        "down": FakeExec(out="[+] Running 2/2\n"),
+    })
+    app.remote = remote
+    app.var_host.set("10.0.0.5")
+    app.var_user.set("root")
+    app.var_deploy_dir.set("/somewhere/else")   # 界面输入框与探测目录不同
+
+    app._on_view_deployments()
+    _flush(app)
+    assert [t for t, _m in asks] == ["确认卸载", "数据目录"]
+    # 卸载 down 作用于探测到的目录
+    assert any("cd" in cmd and "/data/ucm-observability" in cmd and "down" in cmd
+               for cmd in client.commands)
+    _flush(app)   # 处理 worker 完成后的状态投递
+    assert "卸载完成" in app.var_status.get()
+    assert str(app.btn_deployed["state"]) == "normal"   # busy 复位, 按钮恢复可用
+
+
+def test_view_deployments_use_dir_fills_input(app, monkeypatch, no_dialogs):
+    """对话框 \"目录载入到界面\": 探测到的目录回填部署目录输入框."""
+    class StubDialog:
+        def __init__(self, master, items, on_uninstall, on_use_dir, **kw):
+            on_use_dir("/data/ucm-observability")
+
+    monkeypatch.setattr(app_mod, "DeploymentsDialog", StubDialog)
+    monkeypatch.setattr(app_mod.threading, "Thread", _SyncThread)
+    monkeypatch.setattr(app_mod, "paramiko", object())
+    monkeypatch.setattr(app_mod, "yaml", object())
+    remote, _client = _fake_remote({
+        "echo $HOME": FakeExec(out="/root\n"),
+        "docker ps -a": FakeExec(out="prometheus_server|prom/prometheus:latest|Up\n"),
+        "docker inspect": FakeExec(out=(
+            "map[com.docker.compose.project.working_dir:/data/ucm-observability]\n")),
+    })
+    app.remote = remote
+    app.var_host.set("10.0.0.5")
+    app.var_user.set("root")
+    app._on_view_deployments()
+    _flush(app)
+    assert app.var_deploy_dir.get() == "/data/ucm-observability"
+
+
 def test_host_mode_deploy_requires_image_names(app, monkeypatch, no_dialogs):
     errors = []
     monkeypatch.setattr(app_mod.messagebox, "showerror",

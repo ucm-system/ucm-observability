@@ -455,6 +455,75 @@ def test_load_tar_diffid_error_passed_through(tmp_path):
     assert "docker load 失败" in str(excinfo.value)
 
 
+# ------------------------------------------------------------ 已部署服务探测
+
+
+def test_find_deployments_from_container_labels():
+    """容器名 + compose working_dir 标签定位部署目录与容器状态."""
+    handlers = {
+        "docker ps -a": FakeExec(out=(
+            "prometheus_server|prom/prometheus:v3.13.0|Up 2 hours\n"
+            "grafana_server|grafana/grafana:11.6.0|Up 2 hours\n"
+            "nginx-proxy|nginx:latest|Exited (0) 3 hours ago\n")),
+        "docker inspect": FakeExec(out=(
+            "map[com.docker.compose.project:ucm-observability "
+            "com.docker.compose.project.working_dir:/data/ucm-observability]\n")),
+    }
+    docker, client = make_docker(handlers=handlers)
+    items = docker.find_deployments()
+    assert len(items) == 1
+    item = items[0]
+    assert item["dir"] == "/data/ucm-observability"
+    assert set(item["services"]) == {"prometheus_server", "grafana_server"}
+    assert item["services"]["grafana_server"]["image"] == "grafana/grafana:11.6.0"
+    assert item["services"]["prometheus_server"]["status"] == "Up 2 hours"
+    # 每个本工具容器各 inspect 一次; 其它容器 (nginx-proxy) 不查
+    assert sum(1 for c in client.commands if c.startswith("docker inspect")) == 2
+
+
+def test_find_deployments_marker_and_extra_dirs():
+    """标记文件补充部署信息; extra_dirs 探查目录残留 (无容器也列出)."""
+    import json as _json
+    marker = {"schema": "ucmobs-deploy/1", "deployed_at": "2026-12-10 10:00:00",
+              "images": {"prometheus": "prom/prometheus:v3.13.0"},
+              "ports": {"prometheus": 9090, "grafana": 3000},
+              "vllm_targets": ["10.0.1.9:8000"]}
+    handlers = {
+        "docker ps -a": FakeExec(out=""),   # 容器已被删
+        "cat /data/ucm-observability/.ucmobs-deploy.json":
+            FakeExec(out=_json.dumps(marker)),
+        "cat /root/ucm-observability/.ucmobs-deploy.json":
+            FakeExec(code=1, err="No such file or directory"),
+    }
+    docker, _ = make_docker(handlers=handlers)
+    items = docker.find_deployments(
+        extra_dirs=["/data/ucm-observability", "/root/ucm-observability",
+                     "/data/ucm-observability/"])   # 尾斜杠与重复都应去重
+    dirs = [i["dir"] for i in items]
+    assert dirs == ["/data/ucm-observability"]   # 无容器无标记的目录不列出
+    assert items[0]["marker"] == marker
+    assert items[0]["services"] == {}
+
+
+def test_find_deployments_tolerates_docker_failure():
+    handlers = {"docker ps -a": FakeExec(code=1, err="Cannot connect to the Docker daemon")}
+    docker, _ = make_docker(handlers=handlers)
+    assert docker.find_deployments() == []
+
+
+def test_find_deployments_container_without_label_dir_unknown():
+    """容器缺 compose 标签 (手 docker run 起的): 列出但目录未知, 不可卸载."""
+    handlers = {
+        "docker ps -a": FakeExec(out="prometheus_server|prom/prometheus:latest|Restarting (139)\n"),
+        "docker inspect": FakeExec(out="map[]\n"),
+    }
+    docker, _ = make_docker(handlers=handlers)
+    items = docker.find_deployments()
+    assert len(items) == 1
+    assert items[0]["dir"] is None
+    assert "prometheus_server" in items[0]["services"]
+
+
 # ------------------------------------------------------------ compose
 
 

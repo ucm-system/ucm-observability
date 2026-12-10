@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""执行机侧选择对话框: 远端目录浏览 + 执行机已有镜像选择.
+"""执行机侧选择对话框: 远端目录浏览 + 执行机已有镜像选择 + 已部署服务查看.
 
 设计要点:
 - Toplevel 子窗口, 由 DeployApp 在已连接 (或连接成功) 后打开;
@@ -323,4 +323,170 @@ class HostImagePicker(tk.Toplevel):
         self.destroy()
 
     def _cancel(self):
+        self.destroy()
+
+
+# ------------------------------------------------------------ 已部署服务
+
+
+class DeploymentsDialog(tk.Toplevel):
+    """执行机上已部署服务 (本工具部署) 的查看/卸载入口.
+
+    items 为 DockerOps.find_deployments 的结果 (dir/services/marker);
+    选择条目显示详情, 卸载/载入目录通过回调交回主窗口执行 (对话框关闭).
+    """
+
+    def __init__(self, master, items, on_uninstall, on_use_dir):
+        super().__init__(master)
+        self.title("执行机上的已部署服务")
+        self.items = list(items)
+        self.on_uninstall = on_uninstall
+        self.on_use_dir = on_use_dir
+        self._build()
+        self.transient(master)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        try:
+            self.grab_set()
+        except Exception:  # 无窗口管理器 (DT 环境) 时忽略
+            pass
+        self.bind("<Escape>", lambda _event: self._close())
+
+    # ------------------------------------------------------------ 界面
+
+    def _build(self):
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+        self.minsize(640, 440)
+
+        top = ttk.Frame(self, padding=(10, 10, 10, 4))
+        top.grid(row=0, column=0, sticky="ew")
+        ttk.Label(top, foreground="#666666", wraplength=600, justify="left",
+                  text="以下为探测到的本工具部署的监控栈 (依据容器 "
+                       "prometheus_server / grafana_server 与部署标记文件); "
+                       "选择条目查看详情, 可卸载或把目录载入界面").pack(anchor="w")
+
+        mid = ttk.Frame(self, padding=(10, 4, 10, 4))
+        mid.grid(row=1, column=0, sticky="nsew")
+        mid.columnconfigure(0, weight=1)
+        mid.rowconfigure(0, weight=1)
+        self.lst = tk.Listbox(mid, selectmode=tk.BROWSE, exportselection=False,
+                              font=("Consolas", 10))
+        self.lst.grid(row=0, column=0, sticky="nsew")
+        vsb = ttk.Scrollbar(mid, orient="vertical", command=self.lst.yview)
+        self.lst.configure(yscrollcommand=vsb.set)
+        vsb.grid(row=0, column=1, sticky="ns")
+        self.lst.bind("<<ListboxSelect>>", self._on_select)
+        for item in self.items:
+            self.lst.insert(tk.END, self._item_label(item))
+        if self.items:
+            self.lst.selection_set(0)
+            self.lst.event_generate("<<ListboxSelect>>")
+
+        detail = ttk.Frame(self, padding=(10, 4, 10, 4))
+        detail.grid(row=2, column=0, sticky="ew")
+        detail.columnconfigure(0, weight=1)
+        self.txt_detail = tk.Text(detail, height=10, wrap="word",
+                                  font=("Consolas", 9), state="disabled",
+                                  background="#f6f6f6")
+        self.txt_detail.grid(row=0, column=0, sticky="ew")
+
+        bottom = ttk.Frame(self, padding=(10, 4, 10, 10))
+        bottom.grid(row=3, column=0, sticky="ew")
+        self.btn_use_dir = ttk.Button(bottom, text="目录载入到界面",
+                                      command=self._on_use_dir)
+        self.btn_use_dir.pack(side="right")
+        self.btn_uninstall = ttk.Button(bottom, text="卸载此部署…",
+                                        command=self._on_uninstall)
+        self.btn_uninstall.pack(side="right", padx=(0, 6))
+        ttk.Button(bottom, text="关闭", command=self._close).pack(side="left")
+
+        self._render_detail()
+
+    def _item_label(self, item):
+        services = item.get("services") or {}
+        if services:
+            running = all("up" in (s.get("status") or "").lower()
+                          for s in services.values())
+            state = "运行中" if running else "容器未全部运行"
+        else:
+            state = "目录/数据残留 (无容器)"
+        return "%s — %s" % (item.get("dir") or "(目录未知)", state)
+
+    # ------------------------------------------------------------ 动作
+
+    def _selected(self):
+        selection = self.lst.curselection()
+        if not selection:
+            return None
+        return self.items[selection[0]]
+
+    def _on_select(self, _event=None):
+        self._render_detail()
+
+    def _render_detail(self):
+        item = self._selected()
+        self.txt_detail.config(state="normal")
+        self.txt_detail.delete("1.0", "end")
+        if item is None:
+            self.txt_detail.insert("end", "(未选择)")
+        else:
+            for line in self._detail_lines(item):
+                self.txt_detail.insert("end", line + "\n")
+        self.txt_detail.config(state="disabled")
+        # 目录未知的记录 (容器缺 compose 标签) 无法通过本工具卸载
+        usable = bool(item and item.get("dir"))
+        state = "normal" if usable else "disabled"
+        self.btn_uninstall.config(state=state)
+        self.btn_use_dir.config(state=state)
+
+    def _detail_lines(self, item):
+        lines = ["部署目录: %s" % (item.get("dir")
+                                   or "(未知 — 容器缺少 compose 标签)")]
+        services = item.get("services") or {}
+        if services:
+            lines.append("容器:")
+            for name in sorted(services):
+                info = services[name]
+                lines.append("  %s  %s  [%s]"
+                             % (name, info.get("image", "?"),
+                                info.get("status", "?")))
+        else:
+            lines.append("容器: (无 — 可能已停止并移除, 目录保留)")
+        marker = item.get("marker")
+        if marker:
+            lines.append("部署信息 (标记文件):")
+            lines.append("  部署时间: %s" % marker.get("deployed_at", "未知"))
+            lines.append("  工具版本: %s" % marker.get("tool_version", "未知"))
+            images = marker.get("images") or {}
+            if images:
+                lines.append("  镜像: %s" % ", ".join(
+                    "%s=%s" % (k, v) for k, v in sorted(images.items())))
+            ports = marker.get("ports") or {}
+            if ports:
+                lines.append("  端口: %s" % ", ".join(
+                    "%s=%s" % (k, v) for k, v in sorted(ports.items())))
+            targets = marker.get("vllm_targets") or []
+            if targets:
+                lines.append("  vLLM 目标: %s" % ", ".join(targets))
+        else:
+            lines.append("部署信息: 无标记文件 (较早版本部署或非本工具部署)")
+        return lines
+
+    def _on_uninstall(self):
+        item = self._selected()
+        if not item or not item.get("dir"):
+            return
+        remote_dir = item["dir"]
+        self._close()
+        self.on_uninstall(remote_dir)
+
+    def _on_use_dir(self):
+        item = self._selected()
+        if not item or not item.get("dir"):
+            return
+        remote_dir = item["dir"]
+        self._close()
+        self.on_use_dir(remote_dir)
+
+    def _close(self):
         self.destroy()
