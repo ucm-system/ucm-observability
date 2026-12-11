@@ -781,7 +781,19 @@ def test_image_mode_switch_toggles_frames(app):
 
 
 def test_image_mode_layout_entries_fill_rows(app):
-    """排版回归: 输入框独占整行不被同行按钮挤压, 摘要/链接各自换行."""
+    """排版回归: 输入框占满输入列, 摘要/链接各自换行, 三种模式互不挤压."""
+    # 联网模式: 镜像名输入框撑满输入列, 两个服务行的输入区左右对齐
+    _flush(app)
+    for svc in ("prometheus", "grafana"):
+        frame = app.frm_img_online[svc]
+        entries = [w for w in frame.winfo_children()
+                   if w.winfo_class() == "TEntry"]
+        assert len(entries) == 1
+        assert entries[0].winfo_x() == 0
+        assert entries[0].winfo_width() >= frame.winfo_width() - 4
+    assert (app.frm_img_online["prometheus"].winfo_x()
+            == app.frm_img_online["grafana"].winfo_x())
+
     # 离线模式: 路径输入框父容器就是离线区 (不嵌在按钮子行里) => 独占整行
     app.var_image_mode.set("offline")
     app._apply_image_mode()
@@ -799,7 +811,7 @@ def test_image_mode_layout_entries_fill_rows(app):
         assert hint.master in off.winfo_children()      # 在离线区的第二行
         assert hint.master.winfo_y() > entry.winfo_height()  # 位于路径框之下
 
-    # 执行机模式: 镜像名输入框独占整行 (标签+按钮在上一行)
+    # 执行机模式: 镜像名输入框与 "选择执行机镜像…" 按钮同行, 输入框吃掉剩余宽度
     app.var_image_mode.set("host")
     app._apply_image_mode()
     _flush(app)
@@ -807,9 +819,81 @@ def test_image_mode_layout_entries_fill_rows(app):
         host = app.frm_img_host[svc]
         entries = [w for w in host.winfo_children()
                    if w.winfo_class() == "TEntry"]
-        assert len(entries) == 1
-        assert entries[0].winfo_y() > 0          # 在标签+按钮行之下
-        assert entries[0].winfo_width() >= host.winfo_width() - 4
+        buttons = [w for w in host.winfo_children()
+                   if w.winfo_class() == "TButton"]
+        assert len(entries) == 1 and len(buttons) == 1
+        # 同一行: 输入框在按钮左侧, 垂直区间重叠 (按钮撑满行高, 输入框居中)
+        assert entries[0].winfo_x() + entries[0].winfo_width() <= (
+            buttons[0].winfo_x() + 4)
+        assert entries[0].winfo_y() < buttons[0].winfo_height()
+        assert entries[0].winfo_x() == 0          # 输入框在最左
+        assert entries[0].winfo_width() >= (
+            host.winfo_width() - buttons[0].winfo_width() - 12)
+
+
+def test_image_rows_have_persistent_service_labels(app):
+    """回归: 服务名标签常驻标签列, 离线模式也能分清哪个框填哪个服务的镜像包."""
+    for svc, name in (("prometheus", "Prometheus"), ("grafana", "Grafana")):
+        label = app.lbl_img[svc]
+        # 离线模式: 标签可见且文案是 "镜像包"
+        app.var_image_mode.set("offline")
+        app._apply_image_mode()
+        _flush(app)
+        assert label["text"] == "%s 镜像包:" % name
+        assert label.winfo_ismapped()
+        # 联网/执行机模式: 标签可见且文案是 "镜像"
+        for mode in ("online", "host"):
+            app.var_image_mode.set(mode)
+            app._apply_image_mode()
+            _flush(app)
+            assert label["text"] == "%s 镜像:" % name
+            assert label.winfo_ismapped()
+
+
+def test_container_name_inputs_labeled_per_service(app):
+    """回归: 容器名两个输入框各挂服务名标签, 不再是两个无名空框."""
+    frame = app.frm_container_inputs
+    labels = [w for w in frame.winfo_children() if w.winfo_class() == "TLabel"]
+    entries = [w for w in frame.winfo_children()
+               if w.winfo_class() == "TEntry"]
+    assert [l["text"] for l in labels] == ["Prometheus:", "Grafana:"]
+    assert len(entries) == 2
+    _flush(app)
+    prom_label, graf_label = labels
+    prom_entry, graf_entry = entries
+    # 标签紧贴在对应输入框左侧, 两个服务互不混淆
+    assert prom_label.winfo_x() < prom_entry.winfo_x() <= graf_label.winfo_x()
+    assert graf_label.winfo_x() < graf_entry.winfo_x()
+    # 输入框与对应变量绑定正确
+    prom_entry.insert(0, "ucm-prom")
+    graf_entry.insert(0, "ucm-graf")
+    assert app.var_container_prom.get() == "ucm-prom"
+    assert app.var_container_graf.get() == "ucm-graf"
+
+
+def test_config_inputs_share_one_input_column(app):
+    """排版回归: 服务镜像/镜像包/容器名/部署目录输入框共用同一列起点."""
+    _flush(app)
+    img_frame = app.frm_img_online["prometheus"]
+    img_x = img_frame.winfo_rootx()
+    # 联网模式: 镜像输入框与容器名/部署目录输入框同一列起点
+    assert app.frm_container_inputs.winfo_rootx() == img_x
+    assert app.ent_deploy_dir.winfo_rootx() == img_x
+    # 两个服务行的标签列起点一致 (输入框随之对齐)
+    assert (app.lbl_img["prometheus"].winfo_x()
+            == app.lbl_img["grafana"].winfo_x())
+
+    # 切换模式后输入框仍在同一列起点 (不随模式左右跳动)
+    app.var_image_mode.set("offline")
+    app._apply_image_mode()
+    _flush(app)
+    assert app.ent_tar["prometheus"].winfo_rootx() == img_x
+    app.var_image_mode.set("host")
+    app._apply_image_mode()
+    _flush(app)
+    host_entry = [w for w in app.frm_img_host["prometheus"].winfo_children()
+                  if w.winfo_class() == "TEntry"][0]
+    assert host_entry.winfo_rootx() == img_x
 
 
 def test_left_column_content_fits_viewport(app):

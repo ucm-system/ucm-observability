@@ -277,10 +277,17 @@ class DeployApp(tk.Tk):
             row=2, column=3, sticky="e")
 
         # -- 部署配置区
+        # 网格四列: 0=字段标签 (常驻, 不随模式消失), 1=输入框 (伸展, 三种镜像
+        # 模式的输入区互斥共用), 2/3=端口标签与输入 (常显) — 服务行/容器名/
+        # 部署目录共用同一套列, 输入框全部左对齐
         cfg = ttk.LabelFrame(inner, text="部署配置", padding=8)
         cfg.pack(fill="x", pady=(8, 0))
         cfg.columnconfigure(1, weight=1)
-        cfg.columnconfigure(3, weight=1)
+        # 标签列宽度锁定为最宽文案 (离线模式的 "镜像包" 比联网的 "镜像" 宽):
+        # 切换模式时标签列不伸缩, 输入列起点不左右跳动
+        _label_probe = ttk.Label(cfg, text="Prometheus 镜像包:")
+        cfg.columnconfigure(0, minsize=_label_probe.winfo_reqwidth())
+        _label_probe.destroy()
 
         self.var_img_prom = tk.StringVar()
         self.var_img_graf = tk.StringVar()
@@ -310,7 +317,8 @@ class DeployApp(tk.Tk):
                             command=self._apply_image_mode).pack(
                                 side="left", padx=(6, 0))
 
-        # 镜像名 (联网/执行机) 与 镜像包路径 (离线) 占同一网格位, 按模式互斥切换; 端口常显
+        # 镜像行: 服务名标签常驻标签列 (离线模式提示填 "镜像包", 其余提示填
+        # "镜像"), 三种模式的输入区互斥共用输入列, 端口常显在右列
         self.var_tar_prom = tk.StringVar(value="")
         self.var_tar_graf = tk.StringVar(value="")
         self.var_tar_hint_prom = tk.StringVar(value="")
@@ -319,38 +327,41 @@ class DeployApp(tk.Tk):
         self.frm_img_offline = {}
         self.frm_img_host = {}
         self.ent_tar = {}
+        self.lbl_img = {}
         image_rows = [
-            (1, "prometheus", "Prometheus 镜像:", self.var_img_prom,
+            (1, "prometheus", "Prometheus", self.var_img_prom,
              self.var_tar_prom, self.var_tar_hint_prom, self.var_port_prom),
-            (2, "grafana", "Grafana 镜像:", self.var_img_graf,
+            (2, "grafana", "Grafana", self.var_img_graf,
              self.var_tar_graf, self.var_tar_hint_graf, self.var_port_graf),
         ]
-        for row, svc, label_text, img_var, tar_var, tar_hint_var, port_var in image_rows:
+        for row, svc, name, img_var, tar_var, tar_hint_var, port_var in image_rows:
+            label = ttk.Label(cfg, text="%s 镜像:" % name)
+            label.grid(row=row, column=0, sticky="wn")
+            self.lbl_img[svc] = label
+
+            # 联网模式: 镜像名输入框占满输入列
             online = ttk.Frame(cfg)
-            online.grid(row=row, column=0, columnspan=2, sticky="ew")
-            ttk.Label(online, text=label_text).pack(side="left")
-            ttk.Entry(online, textvariable=img_var).pack(
-                side="left", fill="x", expand=True, padx=(6, 0))
+            online.grid(row=row, column=1, sticky="ew", padx=(6, 0))
+            ttk.Entry(online, textvariable=img_var).pack(fill="x")
             self.frm_img_online[svc] = online
 
-            # 执行机模式与联网模式共用镜像名变量 (同一来源, 不会互相覆盖错乱)
-            # 两行布局: 标签+选择按钮一行, 镜像名输入框独占一整行 (一行放不下)
+            # 执行机模式与联网模式共用镜像名变量 (同一来源, 不会互相覆盖错乱);
+            # 镜像名输入框与 "选择执行机镜像…" 按钮同行, 输入框吃掉剩余宽度
             host = ttk.Frame(cfg)
-            host.grid(row=row, column=0, columnspan=2, sticky="ew")
-            head = ttk.Frame(host)
-            head.pack(fill="x")
-            ttk.Label(head, text=label_text).pack(side="left")
-            ttk.Button(head, text="选择执行机镜像…",
-                       command=lambda s=svc: self._on_pick_host_image(s)).pack(
-                           side="left", padx=(8, 0))
-            ttk.Entry(host, textvariable=img_var).pack(
-                fill="x", pady=(2, 0))
+            host.grid(row=row, column=1, sticky="ew", padx=(6, 0))
+            host.columnconfigure(0, weight=1)
+            ttk.Entry(host, textvariable=img_var).grid(
+                row=0, column=0, sticky="ew")
+            ttk.Button(host, text="选择执行机镜像…",
+                       command=lambda s=svc: self._on_pick_host_image(s)).grid(
+                           row=0, column=1, padx=(6, 0))
             self.frm_img_host[svc] = host
 
-            # 离线模式两行布局: 路径输入框独占一整行 (完整显示本地包路径),
-            # "浏览…"按钮与摘要 (大小/包内镜像/架构) 放下一行, 不挤压路径输入框
+            # 离线模式两行布局: 镜像包路径输入框独占一整行 (完整显示本地包
+            # 路径), "浏览…"按钮与摘要 (大小/包内镜像/架构) 放下一行,
+            # 不挤压路径输入框; 服务名由标签列的常驻标签指明
             offline = ttk.Frame(cfg)
-            offline.grid(row=row, column=0, columnspan=2, sticky="ew")
+            offline.grid(row=row, column=1, sticky="ew", padx=(6, 0))
             tar_entry = ttk.Entry(offline, textvariable=tar_var)
             tar_entry.pack(fill="x")
             tar_entry.bind("<FocusOut>",
@@ -362,7 +373,7 @@ class DeployApp(tk.Tk):
                        command=lambda s=svc: self._on_pick_tar(s)).pack(
                            side="left")
             hint_label = ttk.Label(meta_row, textvariable=tar_hint_var,
-                                   foreground="#666666", wraplength=280,
+                                   foreground="#666666", wraplength=200,
                                    justify="left")
             hint_label.pack(side="left", padx=(6, 0))
             if svc == "prometheus":
@@ -371,33 +382,43 @@ class DeployApp(tk.Tk):
                 self.lbl_tar_hint_graf = hint_label
             self.frm_img_offline[svc] = offline
 
-            ttk.Label(cfg, text="端口:").grid(row=row, column=2, sticky="e")
+            # 端口 (与镜像获取方式无关, 常显; 顶对齐到输入框首行)
+            ttk.Label(cfg, text="端口:").grid(row=row, column=2, sticky="en")
             ttk.Entry(cfg, textvariable=port_var, width=7).grid(
-                row=row, column=3, sticky="w", padx=6, pady=3)
+                row=row, column=3, sticky="wn", padx=6)
 
         # 容器名 (高级选项): 默认沿用模板内置名; 同机部署第二套监控栈时
         # 必须改容器名 (docker 容器名全主机唯一), 并配不同的端口.
-        # 两行布局: 输入框一行, 提示一行 (同行放不下)
-        container_row = ttk.Frame(cfg)
-        container_row.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(4, 0))
-        inputs = ttk.Frame(container_row)
-        inputs.pack(fill="x")
-        ttk.Label(inputs, text="容器名 (高级):").pack(side="left")
-        ttk.Entry(inputs, textvariable=self.var_container_prom,
-                  width=18).pack(side="left", padx=(6, 0))
-        ttk.Entry(inputs, textvariable=self.var_container_graf,
-                  width=18).pack(side="left", padx=(6, 0))
+        # 两个输入框各挂服务名标签 (哪个填 Prometheus / 哪个填 Grafana 一眼
+        # 可辨), 默认值提示独占下一行
+        ttk.Label(cfg, text="容器名 (高级):").grid(
+            row=3, column=0, sticky="w", pady=(6, 0))
+        container_inputs = ttk.Frame(cfg)
+        container_inputs.grid(row=3, column=1, columnspan=3, sticky="ew",
+                              padx=(6, 0), pady=(6, 0))
+        container_inputs.columnconfigure(1, weight=1)
+        container_inputs.columnconfigure(3, weight=1)
+        ttk.Label(container_inputs, text="Prometheus:").grid(
+            row=0, column=0, sticky="w")
+        ttk.Entry(container_inputs, textvariable=self.var_container_prom,
+                  width=14).grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        ttk.Label(container_inputs, text="Grafana:").grid(
+            row=0, column=2, sticky="w", padx=(12, 0))
+        ttk.Entry(container_inputs, textvariable=self.var_container_graf,
+                  width=14).grid(row=0, column=3, sticky="ew", padx=(4, 0))
+        self.frm_container_inputs = container_inputs
         self.lbl_container_hint = ttk.Label(
-            container_row,
+            cfg,
             text="默认 prometheus_server / grafana_server; "
                  "同一台执行机部署第二套时, 改容器名并换端口即可避免冲突",
             foreground="#666666", wraplength=500, justify="left")
-        self.lbl_container_hint.pack(anchor="w", pady=(2, 0))
+        self.lbl_container_hint.grid(row=4, column=0, columnspan=4,
+                                     sticky="w", padx=6)
 
         # 离线镜像包下载链接 (可直接点击打开; 仅离线模式显示)
         # 每个链接独占一行: 两个 URL 同一行的自然宽度超过 1200px, 左列放不下
         tar_hint = ttk.Frame(cfg)
-        tar_hint.grid(row=4, column=0, columnspan=4, sticky="w", padx=6)
+        tar_hint.grid(row=5, column=0, columnspan=4, sticky="w", padx=6)
         ttk.Label(tar_hint, text="离线镜像包下载地址 (点击打开):",
                   foreground="#666666").pack(anchor="w")
         self.tar_hint_links = []
@@ -419,9 +440,9 @@ class DeployApp(tk.Tk):
         self._apply_image_mode()
 
         # 部署目录 (可手输, 也可浏览远端目录选择)
-        ttk.Label(cfg, text="部署目录:").grid(row=5, column=0, sticky="w")
+        ttk.Label(cfg, text="部署目录:").grid(row=6, column=0, sticky="w")
         dir_row = ttk.Frame(cfg)
-        dir_row.grid(row=5, column=1, sticky="ew", padx=6, pady=3)
+        dir_row.grid(row=6, column=1, sticky="ew", padx=(6, 0))
         dir_row.columnconfigure(0, weight=1)
         self.ent_deploy_dir = ttk.Entry(dir_row, textvariable=self.var_deploy_dir)
         self.ent_deploy_dir.grid(row=0, column=0, sticky="ew")
@@ -437,23 +458,23 @@ class DeployApp(tk.Tk):
                  "可手输或点 \"浏览…\" 在执行机上选择/新建目录; 支持 ~ 与绝对路径, "
                  "建议放数据盘并预留 2GB 以上 (如 /data/ucm-observability)",
             foreground="#666666", wraplength=500, justify="left")
-        self.lbl_dir_hint.grid(row=6, column=0, columnspan=4, sticky="w", padx=6)
+        self.lbl_dir_hint.grid(row=7, column=0, columnspan=4, sticky="w", padx=6)
         self.var_dir_info = tk.StringVar(
             value="连接执行机后将显示实际部署路径与磁盘剩余空间")
         ttk.Label(cfg, textvariable=self.var_dir_info,
                   foreground="#0a6cc9").grid(
-            row=7, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
+            row=8, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
 
         # vLLM 目标 (一个服务一个输入框, 避免用户手动换行)
         ttk.Label(cfg, text="vLLM 服务地址 (一个服务一个输入框):").grid(
-            row=8, column=0, columnspan=4, sticky="w", pady=(8, 0))
+            row=9, column=0, columnspan=4, sticky="w", pady=(8, 0))
         self.frm_targets = ttk.Frame(cfg)
-        self.frm_targets.grid(row=9, column=0, columnspan=4, sticky="ew", padx=6)
+        self.frm_targets.grid(row=10, column=0, columnspan=4, sticky="ew", padx=6)
         self.target_rows = []
         self._add_target_row(self.DEFAULT_TARGET)
 
         target_tools = ttk.Frame(cfg)
-        target_tools.grid(row=10, column=0, columnspan=4, sticky="w", padx=6, pady=(2, 0))
+        target_tools.grid(row=11, column=0, columnspan=4, sticky="w", padx=6, pady=(2, 0))
         ttk.Button(target_tools, text="+ 添加服务", width=10,
                    command=self._on_add_target).pack(side="left")
         self.lbl_target_hint = ttk.Label(
@@ -466,11 +487,11 @@ class DeployApp(tk.Tk):
                             "vLLM 与执行机同机时填 host.docker.internal:8000",
                   foreground="#666666", wraplength=500,
                   justify="left").grid(
-            row=11, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
+            row=12, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
 
         # 自定义面板
         dash_frame = ttk.Frame(cfg)
-        dash_frame.grid(row=12, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        dash_frame.grid(row=13, column=0, columnspan=4, sticky="ew", pady=(6, 0))
         ttk.Label(dash_frame, text="自定义面板 JSON (可选, 部署时一并导入):").pack(side="left")
         ttk.Button(dash_frame, text="添加文件…", command=self._on_add_dashboards).pack(
             side="left", padx=(8, 0))
@@ -478,7 +499,7 @@ class DeployApp(tk.Tk):
             side="left", padx=(4, 0))
         self.lst_dashboards = tk.Listbox(cfg, height=3, selectmode=tk.EXTENDED,
                                          exportselection=False, font=("Consolas", 9))
-        self.lst_dashboards.grid(row=13, column=0, columnspan=4, sticky="ew", padx=6, pady=3)
+        self.lst_dashboards.grid(row=14, column=0, columnspan=4, sticky="ew", padx=6, pady=3)
 
         # -- 右列: 部署进度 + 日志
         right = ttk.Frame(main)
@@ -931,6 +952,11 @@ class DeployApp(tk.Tk):
             self.tar_hint_frame.grid()
         else:
             self.tar_hint_frame.grid_remove()
+        # 服务名标签常驻标签列, 文案随模式切换: 离线模式填的是 "镜像包" 路径,
+        # 联网/执行机模式填的是 "镜像" 名 — 不切换输入框旁没有任何指代的问题
+        for svc, label in self.lbl_img.items():
+            name = "Prometheus" if svc == "prometheus" else "Grafana"
+            label.configure(text="%s %s" % (name, "镜像包:" if offline else "镜像:"))
 
     # ------------------------------------------------------------ 离线镜像包
 
