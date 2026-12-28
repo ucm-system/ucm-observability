@@ -152,8 +152,10 @@ class DockerOps:
     def compose_down(self, remote_dir) -> CommandResult
     def compose_logs(self, remote_dir, tail=200) -> CommandResult
     def compose_restart(self, remote_dir, service, on_line=None) -> CommandResult
-        # 重启单个 compose 服务 (按服务名, 与容器名无关) — 增量更新采集
-        # 目标后应用新 prometheus.yml; 历史数据在 prom-data 卷不丢
+        # 通用单服务重启入口 (按服务名, 与容器名无关)
+    def compose_recreate_service(self, remote_dir, service, on_line=None) -> CommandResult
+        # up -d --force-recreate --no-deps <service>: 重新挂载并加载单文件 bind mount
+        # 的新配置 (增量更新使用; 不重建其它服务, 数据卷保留)
     def listening_ports(self) -> set[int]          # ss/netstat 解析
     def published_ports(self, own_dir=None) -> set[int]
         # docker ps 端口解析; own_dir 指定时 --filter label=
@@ -265,8 +267,9 @@ class UpdateFlow:
     - 面板上传到部署目录 dashboards/, Grafana 文件 provider 周期扫描
       (默认 10s) 自动加载, 无需重启;
     - 采集目标有变化时重写 prometheus.yml (现有关联读回合并, 保序去重)
-      并按 compose 服务名重启 prometheus 容器 — 历史数据在 prom-data
-      持久化卷, 重启不丢;
+      并强制重建 prometheus 容器 (--no-deps, 不动 Grafana): prometheus.yml
+      是单文件 bind mount, 只 restart 不会重新挂载新 inode; 历史数据在
+      prom-data 持久化卷, 重建不丢;
     - 部署标记文件同步刷新 (旧部署无标记时从远端 compose 解析补建).
     """
     STEPS = [
@@ -278,9 +281,11 @@ class UpdateFlow:
     def run(self) -> DeployResult     # 校验失败/失败均返回结果对象, 不抛异常
         # check: 部署目录须确有部署 (cat docker-compose.yaml/prometheus.yml),
         #        读回现有目标 + 标记文件; 无部署明确报错 (不误当新目录)
-        # targets: 新目标并入现有 (已存在的跳过并告警; 无新增则后续不动 prometheus)
+        # targets: 新目标并入现有 (已存在的跳过并告警; 无新增则不重写文件, 但提交了目标仍会重建 prometheus 应用)
         # dashboards: collect_dashboards(None, custom) 只收集新增面板并上传
-        # apply: 目标有变化才重写 prometheus.yml + compose restart prometheus;
+        # apply: 目标有变化才重写 prometheus.yml; 只要本次提交了 vLLM 目标就
+        #        compose up -d --force-recreate --no-deps prometheus (即使目标
+        #        已在文件中, 也重建以修复之前仅 restart 的旧部署); 仅上传面板不动;
         #        标记文件刷新 (vllm_targets/updated_at; 旧部署从 compose 补建)
         # 结果 URL 的端口以部署为准 (标记/远端 compose), 不采信界面输入
 ```
@@ -358,7 +363,7 @@ image_mode == "host" (执行机镜像模式)?
 - **远端目录浏览器 (`ui/browse.py`)**: Toplevel 模态对话框 — 子目录列表(双击/回车进入, `return "break"` 阻止事件冒泡)、路径栏跳转(`~`/相对路径基于 home 解析并 normpath, 失败提示并还原)、上级、新建文件夹(`mkdir -p`, 拒绝含 `/`、`.`/`..`、`-` 开头的名字); 初始目录不存在时逐级回退到可列出的祖先; 确定回调返回绝对路径, 取消不改状态;
 - **步骤面板**: 8 行步骤,状态图标 `○ 待执行 / ● 进行中 / ✓ 完成 / ✗ 失败 / − 跳过`,当前步骤行显示实时详情文本;底部总进度条;
 - **操作区**: `开始部署`、`取消`、`打开 Grafana 面板`(部署/更新成功后启用,`webbrowser.open`)、`增量更新…`、`卸载…`、`查看已部署…`、`清空日志`、`导出日志`;成功后同时自动打开浏览器并记录日志;
-- **增量更新 (`_on_update`/`_worker_update`)**: 在已有部署上追加 vLLM 目标 + 上传自定义面板, 不重建容器 — 界面上的 vLLM 地址行填**要追加**的地址 (与已有部署中的目标合并, 已存在的跳过), 自定义面板列表选**要新增**的 JSON; 部署目录须是已部署的目录 (可用 `查看已部署…` 载入); 确认弹窗列出追加内容后启动 `UpdateFlow` (5 步: 连接/检查现有部署/合并目标/上传面板/应用配置); 预填的默认目标行 (host.docker.internal:8000) 与末行留空不算要追加的内容; busy 期间按钮禁用;
+- **增量更新 (`_on_update`/`_worker_update`)**: 在已有部署上追加 vLLM 目标 + 上传自定义面板; 提交目标时只强制重建 Prometheus (不动镜像与 Grafana, Grafana provider 自动加载新面板) — 界面上的 vLLM 地址行填**要追加**的地址 (与已有部署中的目标合并, 已存在的跳过), 自定义面板列表选**要新增**的 JSON; 部署目录须是已部署的目录 (可用 `查看已部署…` 载入); 确认弹窗列出追加内容后启动 `UpdateFlow` (5 步: 连接/检查现有部署/合并目标/上传面板/应用配置); 预填的默认目标行 (host.docker.internal:8000) 与末行留空不算要追加的内容; busy 期间按钮禁用;
 - **日志区**: 彩色级别标签(`[信息]/[成功]/[警告]/[错误]`),步骤头行 `==== 步骤 3/8: 准备镜像 ====`;
 - **已部署服务探测 (`ui/browse.py` DeploymentsDialog)**: `查看已部署…` 后台连接 (复用 `_ensure_connection`) + `DockerOps.find_deployments`(**只查 compose 容器 (label 过滤), working_dir 标签定位目录; 凭标记文件识别自定义容器名的部署, 旧部署凭内置默认容器名; 他人 compose 项目不列出**; 界面当前配置目录作为 extra_dirs 探查残留) → 主线程 Toplevel 对话框: 按目录列出部署 (含运行状态摘要), 选中显示详情 (容器/镜像/状态 + 标记文件的部署信息); `卸载此部署…` 走 `_confirm_and_uninstall(探测到的目录)` — **不依赖界面输入框的目录**; `目录载入到界面` 回填部署目录输入框并刷新磁盘信息; 目录未知 (容器缺 compose 标签) 的条目按钮禁用; 执行机上无部署时提示而不开空对话框; 探测/连接失败弹窗指引核对凭据;
 - **线程模型**: 部署/卸载/连接测试/探测在 `threading.Thread` 执行;所有 UI 更新经 `after(0, ...)`;**状态栏只经单层 after 写入** — `set_status` 内部即 post(`var_status.set`), 各 worker 直接调用它; `UiEvents` 早期版本 post(`app.set_status`) 双层排队, 步骤文案的二级入队会晚于 worker 收尾 `set_status("部署成功"/"卸载完成")` 的一级入队, 把最终状态盖回步骤文案 (FIFO 按入队而非发起时间), 已修正;工作线程弹窗用事件同步(与 main 分支既有模式一致)。

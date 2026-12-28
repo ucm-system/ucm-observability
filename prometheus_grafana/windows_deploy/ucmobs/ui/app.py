@@ -43,9 +43,10 @@ except ImportError:
 
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".ucmobs_deploy.json")
 
+# 离线镜像包统一发布页 (Grafana/Prometheus 各版本、amd64/arm64 tar 见 Releases)
 IMAGE_DOWNLOAD_URLS = {
-    "grafana": "https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Grafana",
-    "prometheus": "https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Prometheus",
+    "grafana": "https://github.com/ucm-system/grafana-prom-images",
+    "prometheus": "https://github.com/ucm-system/grafana-prom-images",
 }
 
 _TARBALL_FILETYPES = [("镜像包", "*.tar *.tar.gz *.tgz"), ("所有文件", "*.*")]
@@ -1361,7 +1362,7 @@ class DeployApp(tk.Tk):
     # ------------------------------------------------------------ 卸载
 
     def _on_update(self):
-        """在已有部署上增量更新: 追加 vLLM 目标 + 上传面板, 不重建容器."""
+        """在已有部署上增量更新: 追加 vLLM 目标 + 上传面板, 不动镜像与 Grafana."""
         if self.busy:
             return
         try:
@@ -1390,8 +1391,9 @@ class DeployApp(tk.Tk):
             parts.append("上传面板: %d 个" % len(config.custom_dashboards))
         if not messagebox.askyesno(
                 "确认增量更新",
-                "将在现有部署上增量更新 (不重建容器, 已有面板与历史数据保留):\n"
-                "部署目录: %s\n%s\n采集目标有变化时会重启 Prometheus 容器 (数秒中断)。\n\n是否继续?"
+                "将在现有部署上增量更新 (不动镜像, 已有面板与历史数据保留):\n"
+                "部署目录: %s\n%s\n提交了 vLLM 目标时会强制重建 Prometheus 容器"
+                " (仅数秒中断, Grafana 不动) 以重新加载采集配置。\n\n是否继续?"
                 % (config.deploy_dir, "\n".join(parts))):
             return
         self._save_config()
@@ -1419,7 +1421,10 @@ class DeployApp(tk.Tk):
                 self.log("Grafana 面板地址: %s (账号 admin / admin)" % result.grafana_url, "ok")
                 self.set_status("增量更新完成")
                 self.notify("增量更新完成",
-                            "面板与采集目标已应用到现有部署:\n%s" % result.remote_dir)
+                            "面板与采集目标已应用到现有部署:\n%s\n\n"
+                            "如 Grafana 页面已打开，请刷新页面；在顶部将 job 选为 All，"
+                            "并在 instance/model_name 中选择新增目标。"
+                            % result.remote_dir)
                 self.step_panel.set_steps(DeployPipeline.STEPS)
             else:
                 self.set_status("增量更新失败")

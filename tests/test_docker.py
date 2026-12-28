@@ -622,7 +622,7 @@ def test_compose_logs_service_filter():
 
 
 def test_compose_restart_runs_in_dir_by_service_name():
-    """增量更新用: 按服务名 (与容器名无关) 重启单个 compose 服务."""
+    """按服务名 (与容器名无关) 重启单个 compose 服务."""
     docker, client = make_docker(handlers={
         "restart prometheus": FakeExec(out="prometheus Restarting\n")})
     result = docker.compose_restart("/data/obs", "prometheus")
@@ -636,6 +636,29 @@ def test_compose_restart_uses_standalone_compose_binary():
     docker.compose_cmd = "docker-compose"
     docker.compose_restart("/data/obs", "prometheus")
     assert client.commands[-1] == "cd /data/obs && docker-compose restart prometheus"
+
+
+def test_compose_recreate_service_force_recreates_only_target():
+    """增量更新: 强制重建单个服务以重新挂载单文件配置, --no-deps 不动其它服务."""
+    docker, client = make_docker(handlers={
+        "up -d --force-recreate --no-deps prometheus": FakeExec(
+            out="Container prometheus_server  Recreated\n")})
+    result = docker.compose_recreate_service("/data/obs", "prometheus")
+    assert result.code == 0
+    assert client.commands == [
+        "cd /data/obs && docker compose up -d --force-recreate --no-deps prometheus"]
+
+
+def test_compose_recreate_service_uses_standalone_compose_binary():
+    """docker compose v1 (docker-compose) 同样支持强制重建与 --no-deps."""
+    docker, client = make_docker(
+        execs=[FakeExec(code=1, err="docker: 'compose' is not a docker command"),
+               FakeExec(out="Docker Compose version v1.29.2\n")],
+        handlers={"up -d --force-recreate --no-deps prometheus": FakeExec(out="ok\n")})
+    docker.ensure_compose()
+    docker.compose_recreate_service("/data/obs", "prometheus")
+    assert client.commands[-1] == (
+        "cd /data/obs && docker-compose up -d --force-recreate --no-deps prometheus")
 
 
 # ------------------------------------------------------------ 目录

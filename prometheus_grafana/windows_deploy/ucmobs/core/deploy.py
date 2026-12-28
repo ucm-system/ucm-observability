@@ -1022,9 +1022,10 @@ class UpdateFlow:
 
     与重新部署的区别: 不动镜像与容器编排 — 面板直接上传到部署目录的
     dashboards/, Grafana 文件 provider 周期扫描 (默认 10s) 自动加载;
-    采集目标有变化时重写 prometheus.yml 并按 compose 服务名重启
-    prometheus 容器 (历史数据在 prom-data 卷, 不丢失)。适合给已在
-    运行的监控栈加新服务 / 新面板, 不影响已有数据与面板。
+    采集目标有变化时重写 prometheus.yml, 并强制重建 prometheus 容器
+    (单文件 bind mount 必须重建容器才会重新挂载新配置; --no-deps 不动
+    Grafana; 历史数据在 prom-data 卷, 不丢失)。适合给已在运行的监控栈
+    加新服务 / 新面板, 不影响已有数据与面板。
     """
 
     STEPS = [
@@ -1215,7 +1216,8 @@ class UpdateFlow:
 
     def _step_apply(self, step: StepInfo) -> str:
         self._check_cancel()
-        if len(self._merged_targets) != len(self._existing_targets):
+        targets_changed = len(self._merged_targets) != len(self._existing_targets)
+        if targets_changed:
             self._progress(step, "重写 prometheus.yml (%d 个采集目标) ..."
                            % len(self._merged_targets))
             staging = tempfile.mkdtemp(prefix="ucmobs_update_")
@@ -1227,17 +1229,27 @@ class UpdateFlow:
                     local, "%s/prometheus.yml" % self._remote_dir)
             finally:
                 shutil.rmtree(staging, ignore_errors=True)
-            self._progress(step, "重启 prometheus 容器以应用新目标 ...")
+        # 单文件 bind mount 在容器创建时绑定旧 inode, 仅 restart 可能仍读到旧/
+        # 被截断的配置。只要用户本次仍是带着 vLLM 目标来更新的, 就强制重建
+        # prometheus (--no-deps 不动 Grafana) 以确保 prometheus.yml 被重新挂载并生效;
+        # 这也修复了旧版本写入了配置但仅 restart 没生效、再次增量更新时目标已
+        # 在文件里而被判定"无新增" -> 永远不会重新应用配置的问题。
+        if self.config.vllm_targets:
+            if not targets_changed:
+                self._log("采集目标已写入 prometheus.yml; 重建 prometheus 以重新加载配置 ...")
+            self._progress(step, "强制重建 prometheus 容器以应用采集目标 (仅 prometheus, 不动 Grafana) ...")
             self.docker.ensure_compose()
-            result = self.docker.compose_restart(
+            result = self.docker.compose_recreate_service(
                 self._remote_dir, "prometheus",
                 on_line=lambda line: self._progress(step, line))
             if result.code != 0:
-                raise DeployFailed("重启 prometheus 失败: %s"
+                raise DeployFailed("重建 prometheus 失败: %s"
                                    % excerpt(result.combined))
-            self._log("prometheus 已重启, 新采集目标已生效 (历史数据保留)", "ok")
+            self._log("prometheus 已重建, 新采集目标已生效 (历史数据保留)", "ok")
+            self._log("Grafana 看板若已打开, 请刷新页面; "
+                      "顶部 job=All, 并将 instance/model_name 选为新增目标", "info")
         else:
-            self._log("采集目标无变化, 未重启 prometheus")
+            self._log("仅上传面板, 未变更采集目标, 未重建 prometheus")
         marker = self._refresh_marker()
         if marker and marker.get("ports"):
             self._ports = dict(marker["ports"])

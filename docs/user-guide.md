@@ -25,8 +25,8 @@
 镜像获取 (三选一):
 - 联网: 工具自动 `docker pull` `prom/prometheus:latest` 与 `grafana/grafana:latest`;
 - 离线: 从以下地址提前下载镜像包到本机, 部署时选择/手输路径上传:
-  - [Grafana 镜像包](https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Grafana)
-  - [Prometheus 镜像包](https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Prometheus)
+  - [Grafana 镜像包](https://github.com/ucm-system/grafana-prom-images)
+  - [Prometheus 镜像包](https://github.com/ucm-system/grafana-prom-images)
 - 执行机已有镜像: 执行机上已拉取/导入过镜像时, 直接从 `docker images` 列表选取 (工具校验镜像用途)。
 
 ## 2. 获取与启动工具
@@ -71,7 +71,7 @@ pythonw deploy_client.pyw     # 或双击 deploy_client.pyw
 - 部署目录可手输, 也可点输入框旁的 **浏览…** 打开远端目录浏览器, 在执行机目录树中选择或新建目录 (未连接时会先用当前填写的凭据自动连接)。
 - **容器名 (高级)**: 默认 `prometheus_server` / `grafana_server`。同一台执行机部署**第二套**监控栈时必须改容器名并更换端口 (见 FAQ), 平时保持默认即可。
 - **查看已部署…** 会探测执行机上由本工具部署的监控栈 (详见 §9), 适合程序重启后找回之前的部署。
-- **增量更新…** 在已有部署上追加 vLLM 监控目标、上传新面板 JSON, 不重建容器 (详见 §8)。
+- **增量更新…** 在已有部署上追加 vLLM 监控目标、上传新面板 JSON; 提交目标时只强制重建 Prometheus 容器, 不动 Grafana (详见 §8)。
 
 ## 4. 快速上手
 
@@ -161,7 +161,7 @@ python tools/fetch_image_tar.py grafana/grafana:11.6.0 --arch arm64
 1. 填好 SSH 连接信息, 部署目录填**已部署的目录** (不确定时用 **查看已部署… → 目录载入到界面**);
 2. 在 "vLLM 服务地址" 里填**要追加**的地址 (只填新的; 已在监控里的服务不用重填, 工具会读回现有目标合并去重);
 3. 要补面板就添加自定义面板 JSON (只会上传新加的文件, Grafana 会在约 10 秒内自动加载, **无需重启**);
-4. 点 **增量更新…**, 确认弹窗会列出将追加的目标与面板数; 目标有变化时工具会重启 **Prometheus 容器** (数秒中断, 历史指标数据保留在数据卷中)。
+4. 点 **增量更新…**, 确认弹窗会列出将追加的目标与面板数; 提交 vLLM 目标时工具会**强制重建 Prometheus 容器** (只重建 Prometheus, Grafana 不动; 数秒中断, 历史指标数据保留在数据卷中)。即使目标已存在于 `prometheus.yml`, 也会重建以重新挂载并加载配置, 可用于修复“配置已写入但新目标未生效”。
 
 说明:
 - 填的地址已在现有监控里时, 日志提示 "已存在, 跳过", 不会重复采集;
@@ -260,12 +260,13 @@ docker compose up -d
 - 确认 vLLM 服务已启动且 `/metrics` 可访问;
 - vLLM 地址填写的是 **执行机视角** 可达的地址: 若 vLLM 就跑在执行机本机, 填 `host.docker.internal:8000` (容器内访问宿主机) 或宿主机内网 IP, 不要填 `127.0.0.1:8000`;
 - 部署多个 vLLM 实例时每个实例一个输入框, 会生成多个 scrape job。
+- **增量更新后看不到新服务**: 先刷新已打开的 Grafana 页面 (看板变量只在加载时刷新); 在 `vLLM (UCM Metrics)` 顶部把 `job` 设为 `All`, 并在 `instance` / `model_name` 下拉中选新增目标 (`vLLM - 服务状态`、`vLLM - Numeric Summary` 默认聚合所有实例)。若仍无数据, 用 Prometheus 的 **Targets** 页面确认新增 job (`vllm-2` 等) 状态为 UP。
 
 **Q: 程序重启后, 还能找到/卸载之前部署的服务吗?**
 能 — 点 **查看已部署…**。工具通过执行机上的容器 (`prometheus_server`/`grafana_server`) 及其部署目录标签探测, 不依赖本机记录; 部署时还会在部署目录写入标记文件 `.ucmobs-deploy.json` (记录部署时间、镜像、端口、vLLM 目标, 不含密码), 供查看详情。找到后可直接在对话框里卸载, 或把目录载入界面重新部署。
 
 **Q: 新增了一个 vLLM 服务, 必须重新部署吗?**
-不用 — 用 **增量更新…**: 部署目录填已部署的目录, vLLM 地址只填新服务的地址, 点按钮即可。工具把新目标合并进现有 `prometheus.yml` 并只重启 Prometheus 容器 (Grafana 不动, 历史数据保留)。补充面板 JSON 也走增量更新, 连重启都不需要。
+不用 — 用 **增量更新…**: 部署目录填已部署的目录, vLLM 地址只填新服务的地址, 点按钮即可。工具把新目标合并进现有 `prometheus.yml`, 并只强制重建 Prometheus 容器以重新挂载、加载新配置 (Grafana 不动, 历史数据保留)。补充面板 JSON 也走增量更新, 连 Prometheus 都不需要动。
 
 **Q: 想换端口/换镜像重新部署?**
 直接修改配置再点 "开始部署", 会重新生成配置并 `docker compose up -d --force-recreate` 强制重建容器 (新的采集目标/端口/镜像立即生效), 已存在的镜像不会重新下载。

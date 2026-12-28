@@ -1410,7 +1410,8 @@ def _update_handlers(prom_targets=("10.0.1.9:8000",), marker=None,
             FakeExec(code=1) if marker is None else FakeExec(
                 out=json.dumps(marker))),
         "docker compose version": FakeExec(out="Docker Compose version v2.29\n"),
-        "restart prometheus": FakeExec(out="prometheus Restarting\n"),
+        "up -d --force-recreate --no-deps prometheus": FakeExec(
+            out="Container prometheus_server  Recreated\nContainer prometheus_server  Starting\n"),
     }
     return handlers
 
@@ -1427,7 +1428,7 @@ def build_update_flow(handlers=None, sftp=None, config=None, events=None,
 
 
 def test_update_adds_targets_and_dashboards(tmp_path):
-    """增量更新 happy path: 读回现有目标合并 + 上传面板 + 重启 prometheus."""
+    """增量更新 happy path: 读回现有目标合并 + 上传面板 + 重建 prometheus."""
     sftp = FakeSFTP()
     marker = {"schema": "ucmobs-deploy/1",
               "deployed_at": "2026-12-01 10:00:00",
@@ -1456,8 +1457,11 @@ def test_update_adds_targets_and_dashboards(tmp_path):
     # 面板上传到部署目录 dashboards/ (Grafana provider 自动加载)
     assert "/data/obs/dashboards/custom.json" in sftp.files
 
-    # 目标有变化 -> 按 compose 服务名重启 prometheus (与容器名无关)
-    assert any("restart prometheus" in c for c in client.commands)
+    # 目标有变化 -> 强制重建 prometheus 以重新挂载新的 prometheus.yml
+    # (单文件 bind mount 仅 restart 可能继续读旧 inode), 且 --no-deps 只动它
+    assert any("up -d --force-recreate --no-deps prometheus" in c
+               for c in client.commands)
+    assert not any(" restart prometheus" in c for c in client.commands)
 
     # 标记文件更新为合并后的目标 (其余部署信息保留)
     refreshed = json.loads(sftp.files["/data/obs/.ucmobs-deploy.json"].decode("utf-8"))
@@ -1471,8 +1475,13 @@ def test_update_adds_targets_and_dashboards(tmp_path):
     assert result.remote_dir == "/data/obs"
 
 
-def test_update_skips_existing_targets_without_restart(tmp_path):
-    """填的目标已存在: 不重写 prometheus.yml、不重启, 标记仍刷新."""
+def test_update_existing_targets_still_recreates_prometheus(tmp_path):
+    """填的目标已在 prometheus.yml: 不重写文件, 但仍重建 prometheus 重新应用.
+
+    旧版本增量更新只做了 restart, 单文件 bind mount 可能仍挂旧 inode, 出现
+    "配置已写入但采集目标没生效"; 重试时目标已在文件里会被判定无新增,
+    如果因此跳过重建就永远无法自愈。故用户提交了目标就必须强制重建。
+    """
     sftp = FakeSFTP()
     cfg = DeployConfig(host="10.0.0.5", deploy_dir="/data/obs",
                        vllm_targets=["10.0.1.9:8000"])   # 与现有相同
@@ -1483,7 +1492,9 @@ def test_update_skips_existing_targets_without_restart(tmp_path):
     assert result.ok, result.message
     assert events.step_message("targets") == "无新增采集目标"
     assert "/data/obs/prometheus.yml" not in sftp.files      # 未重写
-    assert not any("restart" in c for c in client.commands)  # 未重启
+    assert any("up -d --force-recreate --no-deps prometheus" in c
+               for c in client.commands)
+    assert not any(" restart prometheus" in c for c in client.commands)
     refreshed = json.loads(sftp.files["/data/obs/.ucmobs-deploy.json"].decode("utf-8"))
     assert refreshed["vllm_targets"] == ["10.0.1.9:8000"]
 

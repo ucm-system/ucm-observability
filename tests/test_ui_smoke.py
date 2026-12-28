@@ -1516,7 +1516,8 @@ def test_update_button_flow(app, monkeypatch, tmp_path, no_dialogs):
             "    - 10.0.1.9:8000\n")),
         "cat /data/obs/.ucmobs-deploy.json": FakeExec(out=json.dumps(marker)),
         "docker compose version": FakeExec(out="Docker Compose version v2.29\n"),
-        "restart prometheus": FakeExec(out="prometheus Restarting\n"),
+        "up -d --force-recreate --no-deps prometheus": FakeExec(
+            out="Container prometheus_server  Recreated\n"),
     })
     app.remote = remote
     app.var_host.set("10.0.0.5")
@@ -1532,10 +1533,12 @@ def test_update_button_flow(app, monkeypatch, tmp_path, no_dialogs):
     assert confirmed and confirmed[0][0] == "确认增量更新"
     assert "10.0.3.9:8000" in confirmed[0][1]
     assert "/data/obs" in confirmed[0][1]
-    # 执行了: 合并后的 prometheus.yml 上传、面板上传、按服务名重启
+    # 执行了: 合并后的 prometheus.yml 上传、面板上传、仅重建 prometheus
     assert "/data/obs/prometheus.yml" in client.sftp.files
     assert "/data/obs/dashboards/extra.json" in client.sftp.files
-    assert any("restart prometheus" in c for c in client.commands)
+    assert any("up -d --force-recreate --no-deps prometheus" in c
+               for c in client.commands)
+    assert not any(" restart prometheus" in c for c in client.commands)
     # 完成态: 状态栏 + 通知 + 打开按钮 + busy 复位
     assert app.var_status.get() == "增量更新完成"
     assert notified and notified[0][0] == "增量更新完成"
@@ -1621,6 +1624,10 @@ def test_tar_download_links_visible_and_clickable(monkeypatch, app):
     assert len(texts) == 2
     assert all(text.startswith("https://") for text in texts)
     assert any("Prometheus" not in text for text in texts)  # 链接文本本身不含服务名
+    assert app_mod.IMAGE_DOWNLOAD_URLS == {
+        "grafana": "https://github.com/ucm-system/grafana-prom-images",
+        "prometheus": "https://github.com/ucm-system/grafana-prom-images",
+    }
 
     app.var_image_mode.set("offline")
     app._apply_image_mode()

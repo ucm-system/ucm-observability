@@ -8,8 +8,8 @@
     - [`docker compose`](https://docs.docker.com/compose/install/linux/#install-using-the-repository)
 - 已启动 vllm 推理服务
 - 部署 Prometheus + Grafana 服务需要的镜像 'Grafana/Prometheus:latest'，如果未找到，部署工具会尝试 `docker pull` 下载，也可以从以下地址下载并导入镜像至服务器:
-  - [Grafana 镜像下载](https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Grafana)
-  - [Prometheus 镜像下载](https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Prometheus)
+  - [Grafana 镜像下载](https://github.com/ucm-system/grafana-prom-images)
+  - [Prometheus 镜像下载](https://github.com/ucm-system/grafana-prom-images)
 
 
 ## 一键部署（for Windows PC）
@@ -36,8 +36,8 @@
 - 部署成功后自动打开 Grafana，账号密码 admin / admin；也可点击 "打开 Grafana 面板" 按钮
 
 镜像获取方式二选一：**联网**时镜像不在服务器上自动 `docker pull`；**离线**时上传本地镜像包导入（界面显式选择模式，离线模式附带可点击的离线镜像包下载地址）：
-- Grafana 镜像包: https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Grafana
-- Prometheus 镜像包: https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Prometheus
+- Grafana 镜像包: https://github.com/ucm-system/grafana-prom-images
+- Prometheus 镜像包: https://github.com/ucm-system/grafana-prom-images
 还支持部署目录数据持久化（Prometheus 指标保留 15 天 / 10GB 自动封顶，防止写满磁盘）、端口冲突检测、一键卸载（可选保留数据）。
 
 详细操作说明见 [用户使用手册](docs/user-guide.md)。
@@ -75,4 +75,3 @@ python -m pytest tests/ -q    # DT 测试, 无需真实服务器/docker
 ```
 
 CI 会在 Windows / Ubuntu 上自动执行测试 (`.github/workflows/run-tests.yml`)。
-
