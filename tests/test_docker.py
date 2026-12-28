@@ -1,0 +1,406 @@
+# -*- coding: utf-8 -*-
+"""DT 测试: ucmobs.core.docker (镜像/导入/compose/端口/健康检查)."""
+
+import pytest
+
+from ucmobs.core.docker import (DockerError, DockerOps, LineDeduper,
+                                excerpt, human_size, normalize_image)
+from ucmobs.core.remote import RemoteHost
+
+from fakes import FakeExec, FakeSSHClient, FakeSFTP
+
+
+def make_docker(execs=None, sftp=None, handlers=None, log=None, cancelled=None):
+    client = FakeSSHClient(execs=execs, sftp=sftp, handlers=handlers)
+    host = RemoteHost(client_factory=lambda *args: client)
+    host.connect("fake-host", 22, "root", "pw")
+    docker = DockerOps(host, log=log, cancelled=cancelled)
+    return docker, client
+
+
+# ------------------------------------------------------------ 工具函数
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("prom/prometheus", "prom/prometheus:latest"),
+    ("prom/prometheus:latest", "prom/prometheus:latest"),
+    ("grafana/grafana:10.2.0", "grafana/grafana:10.2.0"),
+    ("registry:5000/xy/prom", "registry:5000/xy/prom:latest"),
+    ("registry:5000/xy/prom:v2", "registry:5000/xy/prom:v2"),
+    ("  ", ""),
+    ("", ""),
+])
+def test_normalize_image(raw, expected):
+    assert normalize_image(raw) == expected
+
+
+def test_human_size():
+    assert human_size(512) == "512 B"
+    assert human_size(4096) == "4.0 KB"
+    assert human_size(266 * 1024 * 1024) == "266.0 MB"
+
+
+def test_excerpt_truncates_tail():
+    text = "x" * 1000
+    result = excerpt(text, limit=100)
+    assert result.startswith("...")
+    assert len(result) == 103
+    assert result.endswith("x" * 100)
+
+
+def test_line_deduper():
+    seen = []
+    dedupe = LineDeduper(seen.append)
+    for line in ["a", "a", "a", "b", "a"]:
+        dedupe(line)
+    assert seen == ["a", "b", "a"]
+
+
+# ------------------------------------------------------------ 环境检查
+
+
+def test_check_docker_ok():
+    docker, _ = make_docker(handlers={"docker --version": FakeExec(out="Docker version 27.0.3, build abc\n")})
+    assert "27.0.3" in docker.check_docker()
+
+
+def test_check_docker_missing():
+    docker, _ = make_docker(handlers={"docker --version": FakeExec(code=127, err="command not found")})
+    with pytest.raises(DockerError, match="未安装 docker"):
+        docker.check_docker()
+
+
+def test_ensure_compose_v2():
+    docker, _ = make_docker(handlers={"docker compose version": FakeExec(out="Docker Compose version v2.29.1\n")})
+    assert docker.ensure_compose() == "docker compose"
+
+
+def test_ensure_compose_v1_fallback():
+    docker, _ = make_docker(execs=[
+        FakeExec(code=1, err="unknown"),                      # docker compose version
+        FakeExec(out="docker-compose version 1.29.2\n"),      # docker-compose --version
+    ])
+    assert docker.ensure_compose() == "docker-compose"
+
+
+def test_ensure_compose_missing():
+    docker, _ = make_docker(execs=[
+        FakeExec(code=1),  # docker compose version
+        FakeExec(code=1),  # docker-compose --version
+    ])
+    with pytest.raises(DockerError, match="未安装 docker compose"):
+        docker.ensure_compose()
+
+
+# ------------------------------------------------------------ 镜像
+
+
+def test_image_exists_true():
+    docker, client = make_docker(handlers={"docker images": FakeExec(out="prom/prometheus:latest\n")})
+    assert docker.image_exists("prom/prometheus:latest") is True
+    assert "reference=prom/prometheus:latest" in client.commands[0]
+
+
+def test_image_exists_false_on_empty():
+    docker, _ = make_docker(handlers={"docker images": FakeExec(out="")})
+    assert docker.image_exists("prom/prometheus") is False
+
+
+def test_image_id_returns_first():
+    docker, _ = make_docker(handlers={"docker images": FakeExec(out="sha256:abcd1234\n")})
+    assert docker.image_id("grafana/grafana") == "sha256:abcd1234"
+
+
+def test_image_id_none_when_absent():
+    docker, _ = make_docker(handlers={"docker images": FakeExec(out="")})
+    assert docker.image_id("grafana/grafana") is None
+
+
+def test_pull_image_success_streams_lines():
+    docker, client = make_docker(handlers={
+        "docker pull": FakeExec(out="Pulling from library/prometheus\nStatus: Downloaded\n", code=0)
+    })
+    lines = []
+    result = docker.pull_image("prom/prometheus", on_line=lines.append)
+    assert result.code == 0
+    assert lines == ["Pulling from library/prometheus", "Status: Downloaded"]
+    assert "docker pull" in client.commands[0]
+    assert "prom/prometheus:latest" in client.commands[0]
+
+
+def test_pull_image_failure_reports_code():
+    docker, _ = make_docker(handlers={
+        "docker pull": FakeExec(out="Error response from daemon: pull access denied\n", code=1)
+    })
+    result = docker.pull_image("no/suchimage", on_line=None)
+    assert result.code == 1
+
+
+# ------------------------------------------------------------ load_tar
+
+
+def _write_tar(tmp_path, name="pkg.tar", size=128):
+    path = tmp_path / name
+    path.write_bytes(b"\0" * size)
+    return str(path)
+
+
+def test_load_tar_success(tmp_path):
+    tar = _write_tar(tmp_path)
+    sftp = FakeSFTP()
+    docker, client = make_docker(execs=[
+        FakeExec(code=0),                                        # mkdir -p images dir
+        FakeExec(out="Loaded image: prom/prometheus:latest\n"),  # docker load
+        FakeExec(code=0),                                        # rm -f remote tar
+    ], sftp=sftp)
+    effective = docker.load_tar("prometheus", tar, "prom/prometheus:latest",
+                                "/home/root/ucm-observability/images")
+    assert effective == "prom/prometheus:latest"
+    assert sftp.puts[0][1] == "/home/root/ucm-observability/images/pkg.tar"
+    assert "docker load -i" in client.commands[1]
+    assert "rm -f" in client.commands[2]
+
+
+def test_load_tar_local_missing(tmp_path):
+    docker, _ = make_docker()
+    with pytest.raises(DockerError, match="本地镜像包不存在"):
+        docker.load_tar("prom", str(tmp_path / "nope.tar"), "prom/prometheus", "/remote/images")
+
+
+def test_load_tar_load_failure(tmp_path):
+    tar = _write_tar(tmp_path)
+    docker, _ = make_docker(execs=[
+        FakeExec(code=0),
+        FakeExec(err="invalid tar", code=1),
+        FakeExec(code=0),  # rm
+    ])
+    with pytest.raises(DockerError, match="docker load 失败"):
+        docker.load_tar("prom", tar, "prom/prometheus", "/remote/images")
+
+
+def test_load_tar_package_has_different_name(tmp_path):
+    tar = _write_tar(tmp_path, "prom-offline.tar")
+    docker, _ = make_docker(execs=[
+        FakeExec(code=0),                                            # mkdir
+        FakeExec(out="Loaded image: prom/prometheus:v2.53.0\n"),     # load
+        FakeExec(code=0),                                            # rm
+    ])
+    effective = docker.load_tar("prometheus", tar, "prom/prometheus:latest",
+                                "/remote/images")
+    assert effective == "prom/prometheus:v2.53.0"
+
+
+def test_load_tar_image_id_only_gets_tagged(tmp_path):
+    tar = _write_tar(tmp_path)
+    docker, client = make_docker(execs=[
+        FakeExec(code=0),                                   # mkdir
+        FakeExec(out="Loaded image ID: sha256:deadbeef\n"),  # load
+        FakeExec(code=0),                                   # rm
+        FakeExec(out=""),                                   # image_exists check -> false
+        FakeExec(code=0),                                   # docker tag
+    ])
+    effective = docker.load_tar("grafana", tar, "grafana/grafana:latest", "/remote/images")
+    assert effective == "grafana/grafana:latest"
+    assert "docker tag sha256:deadbeef" in client.commands[4]
+
+
+def test_load_tar_progress_callback_forwarded(tmp_path):
+    tar = _write_tar(tmp_path, size=2048)
+    sftp = FakeSFTP()
+    docker, _ = make_docker(execs=[
+        FakeExec(code=0),
+        FakeExec(out="Loaded image: grafana/grafana:latest\n"),
+        FakeExec(code=0),
+    ], sftp=sftp)
+    seen = []
+    docker.load_tar("grafana", tar, "grafana/grafana:latest", "/remote/images",
+                    on_progress=lambda done, total: seen.append((done, total)))
+    assert seen == [(2048, 2048)]
+
+
+# ------------------------------------------------------------ compose
+
+
+PS_OUTPUT = """
+NAME                 IMAGE                       STATUS
+prometheus_server    prom/prometheus:latest      Up 12 seconds
+grafana_server       grafana/grafana:latest      Up 11 seconds (healthy)
+""".strip() + "\n"
+
+
+def test_compose_up_stream_output():
+    docker, client = make_docker(handlers={"up -d": FakeExec(out="[+] Running 3/3\n ✔ Container grafana_server Started\n", code=0)})
+    lines = []
+    result = docker.compose_up("/srv/ucm", on_line=lines.append)
+    assert result.code == 0
+    assert lines[0].startswith("[+]")
+    assert client.commands[0] == "cd /srv/ucm && docker compose up -d"
+
+
+def test_compose_ps():
+    docker, _ = make_docker(handlers={"ps": FakeExec(out=PS_OUTPUT)})
+    result = docker.compose_ps("/srv/ucm")
+    assert result.code == 0
+    assert DockerOps.all_containers_up(result.out) is True
+
+
+def test_all_containers_up_rejects_exited():
+    text = "NAME IMAGE STATUS\nprometheus_server prom/prometheus:latest Exited (1) 5s ago\n"
+    assert DockerOps.all_containers_up(text) is False
+
+
+def test_all_containers_up_rejects_empty():
+    assert DockerOps.all_containers_up("") is False
+    assert DockerOps.all_containers_up("NAME IMAGE STATUS\n") is False
+
+
+def test_compose_v1_command_style():
+    docker, client = make_docker(execs=[
+        FakeExec(code=1),
+        FakeExec(out="docker-compose version 1.29\n"),
+    ])
+    docker.ensure_compose()
+    docker.compose_up("/srv/x")
+    assert client.commands[-1] == "cd /srv/x && docker-compose up -d"
+
+
+def test_compose_logs_command():
+    docker, client = make_docker(handlers={"logs": FakeExec(out="(no logs)\n")})
+    docker.compose_logs("/srv/ucm", tail=50)
+    assert "logs --tail=50" in client.commands[0]
+
+
+# ------------------------------------------------------------ 目录
+
+
+def test_make_dirs_failure_raises():
+    docker, _ = make_docker(handlers={"mkdir -p": FakeExec(code=1, err="permission denied")})
+    with pytest.raises(DockerError, match="创建远端目录失败"):
+        docker.make_dirs("/root/no-perm")
+
+
+def test_remove_dir():
+    docker, client = make_docker(handlers={"rm -rf": FakeExec(code=0)})
+    docker.remove_dir("/srv/ucm")
+    assert "rm -rf -- /srv/ucm" in client.commands[0]
+
+
+def test_home_dir():
+    docker, _ = make_docker(handlers={"echo $HOME": FakeExec(out="/home/ops\n")})
+    assert docker.home_dir() == "/home/ops"
+
+
+def test_home_dir_failure():
+    docker, _ = make_docker(handlers={"echo $HOME": FakeExec(code=1)})
+    with pytest.raises(DockerError, match="主目录"):
+        docker.home_dir()
+
+
+# ------------------------------------------------------------ 端口
+
+
+SS_OUTPUT = """
+State Recv-Q Send-Q Local Address:Port Peer Address:Port
+LISTEN 0      128        0.0.0.0:22         0.0.0.0:*
+LISTEN 0      128        0.0.0.0:9090       0.0.0.0:*
+LISTEN 0      128           [::]:3000          [::]:*
+""".strip() + "\n"
+
+
+NETSTAT_OUTPUT = """
+Proto Recv-Q Send-Q Local Address          Foreign Address        State
+tcp        0      0 0.0.0.0:22             0.0.0.0:*              LISTEN
+tcp        0      0 0.0.0.0:9090           0.0.0.0:*              LISTEN
+""".strip() + "\n"
+
+
+def test_listening_ports_ss():
+    docker, _ = make_docker(handlers={"ss -ltn": FakeExec(out=SS_OUTPUT)})
+    assert docker.listening_ports() == {22, 9090, 3000}
+
+
+def test_listening_ports_netstat_fallback():
+    docker, _ = make_docker(handlers={"netstat": FakeExec(out=NETSTAT_OUTPUT)})
+    assert docker.listening_ports() == {22, 9090}
+
+
+def test_published_ports():
+    docker, _ = make_docker(handlers={"docker ps": FakeExec(
+        out="0.0.0.0:9090->9090/tcp, [::]:9090->9090/tcp\n0.0.0.0:3000->3000/tcp\n")})
+    assert docker.published_ports() == {9090, 3000}
+
+
+def test_port_conflicts_ignores_own_containers():
+    # 9090 监听且由 docker 容器发布 -> 不算冲突; 3000 监听但非 docker -> 冲突
+    docker, _ = make_docker(handlers={
+        "ss -ltn": FakeExec(out="LISTEN 0 128 0.0.0.0:9090 0.0.0.0:*\nLISTEN 0 128 [::]:3000 [::]:*\n"),
+        "docker ps": FakeExec(out="0.0.0.0:9090->9090/tcp\n"),
+    })
+    assert docker.port_conflicts([9090, 3000, 8000]) == [3000]
+
+
+def test_port_conflicts_none_when_free():
+    docker, _ = make_docker(handlers={"ss -ltn": FakeExec(out="LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n")})
+    assert docker.port_conflicts([9090, 3000]) == []
+
+
+# ------------------------------------------------------------ 健康检查
+
+
+def test_probe_http_ok_with_curl():
+    docker, _ = make_docker(handlers={
+        "command -v curl": FakeExec(out="yes\n"),
+        "curl": FakeExec(out="200"),
+    })
+    assert docker.probe_http_ok("http://127.0.0.1:3000/api/health") is True
+
+
+def test_probe_http_not_ready_with_curl():
+    docker, _ = make_docker(handlers={
+        "command -v curl": FakeExec(out="yes\n"),
+        "curl": FakeExec(out="000"),
+    })
+    assert docker.probe_http_ok("http://127.0.0.1:3000/api/health") is False
+
+
+def test_probe_http_fallback_wget():
+    docker, _ = make_docker(handlers={
+        "command -v curl": FakeExec(out="no\n"),
+        "wget": FakeExec(code=0),
+    })
+    assert docker.probe_http_ok("http://127.0.0.1:3000/api/health") is True
+
+
+def test_wait_grafana_ready_immediate():
+    docker, _ = make_docker(handlers={
+        "command -v curl": FakeExec(out="yes\n"),
+        "curl": FakeExec(out="200"),
+    })
+    assert docker.wait_grafana_ready(3000, timeout=5, interval=0.05) is True
+
+
+def test_wait_grafana_ready_timeout():
+    docker, _ = make_docker(handlers={
+        "command -v curl": FakeExec(out="yes\n"),
+        "curl": FakeExec(out="000"),
+    })
+    polls = []
+    result = docker.wait_grafana_ready(3000, timeout=0.3, interval=0.05,
+                                       on_poll=lambda n, t: polls.append(n))
+    assert result is False
+    assert len(polls) >= 2
+
+
+def test_wait_grafana_ready_cancelled():
+    calls = {"n": 0}
+
+    def cancelled():
+        calls["n"] += 1
+        return calls["n"] > 1  # 第二次轮询时取消
+
+    docker, _ = make_docker(handlers={
+        "command -v curl": FakeExec(out="yes\n"),
+        "curl": FakeExec(out="000"),
+    }, cancelled=cancelled)
+    assert docker.wait_grafana_ready(3000, timeout=10, interval=0.01) is False
+    assert calls["n"] == 2

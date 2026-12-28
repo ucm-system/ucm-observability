@@ -1,5 +1,7 @@
 # UCM Prometheus + Grafana 部署工具
 
+> 开发文档: [架构设计](docs/design.md) | [用户使用手册](docs/user-guide.md) | [DT 测试报告](docs/dt-test-report.md) | [构建指南](prometheus_grafana/windows_deploy/Readme.md)
+
 ## 前置准备工作
 - 远程服务器已安装 docker、docker compose，下载：
     - [`docker`](https://docs.docker.com/engine/install/)
@@ -17,21 +19,28 @@
 
 ### 安装
 请到发布页面下载对应的安装包：[Release page](https://github.com/ucm-system/ucm-observability/releases)
+（也可在 Actions 手动触发 `Build EXE` 工作流从任意分支构建）
 
 ### 一键部署 Grafana + Prometheus 可视化界面
 
 在 windows pc 上打开 `dist/UCMObsDeploy.exe`，连接到远程服务器，并填写关键信息，一键部署
 - 填写远程服务器 SSH 连接信息 (主机、端口、用户名、密码)
 - 点击 "连接测试" 确认连接正常
-- 确认容器镜像名称是否正确 (自动从 `docker-compose.yaml` 读取)
+- 确认容器镜像名称与端口是否正确 (自动从 `docker-compose.yaml` 读取)
 - 填写 vLLM 服务地址 (每行一个, `host:port` 格式)
+- (可选) 添加自定义 Grafana 面板 JSON、预选离线镜像包
 - 点击 "开始部署"
-- 部署成功后会自动显示 Grafana 访问地址，账号密码
+- 界面逐步显示 8 个部署步骤（连接 → 环境检查 → 镜像准备 → 生成配置 → 上传 → 启动 → 健康检查 → 完成）与实时日志
+- 部署成功后自动打开 Grafana，账号密码 admin / admin；也可点击 "打开 Grafana 面板" 按钮
 
+镜像不在服务器上时自动 `docker pull`；执行机离线时可上传本地镜像包导入（支持弹窗选择或部署前预选）。
+还支持部署目录数据持久化、端口冲突检测、一键卸载（可选保留数据）。
 
+详细操作说明见 [用户使用手册](docs/user-guide.md)。
 
 ### 访问
 打开网页浏览器，输入 Grafana 访问地址（登录提示修改密码），运行推理测试后等待几分钟，即可查看指标
+
 
 
 
@@ -50,3 +59,16 @@ docker compose up
 cd prometheus_grafana
 docker compose down
 ```
+
+
+## 开发与测试
+
+部署工具源码位于 `prometheus_grafana/windows_deploy/` (入口 `deploy_client.pyw`, 实现于 `ucmobs` 包), 模块划分与接口设计见 [docs/design.md](docs/design.md)。
+
+```bash
+pip install -r prometheus_grafana/windows_deploy/requirements.txt pytest
+python -m pytest tests/ -q    # DT 测试, 无需真实服务器/docker
+```
+
+CI 会在 Windows / Ubuntu 上自动执行测试 (`.github/workflows/run-tests.yml`)。
+
