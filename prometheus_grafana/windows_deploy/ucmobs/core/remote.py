@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import shlex
 import time
 from typing import Callable, List, NamedTuple, Optional
 
@@ -108,11 +109,43 @@ class RemoteHost:
         err = stderr.read().decode("utf-8", "replace")
         return CommandResult(code, out, err)
 
+    def list_dir(self, path: str, timeout: int = 30) -> List[str]:
+        """列出远端目录下的子目录名 (仅目录, 不含隐藏目录, ls 排序).
+
+        供 UI 目录浏览器使用; 失败 (目录不存在/无权限) 抛 RemoteError.
+        """
+        path = (path or "/").rstrip("/") or "/"
+        result = self.run("ls -1p %s/" % shlex.quote(path), timeout=timeout)
+        if result.code != 0:
+            detail = (result.err or result.out or "").strip()
+            detail = detail.splitlines()[-1] if detail else "退出码 %d" % result.code
+            raise RemoteError("无法读取目录 %s: %s" % (path, detail))
+        return [line.rstrip("/")
+                for line in result.out.splitlines()
+                if line.endswith("/")]
+
+    def make_dir(self, path: str, timeout: int = 30) -> None:
+        """在远端创建目录 (mkdir -p, 允许已存在); 失败抛 RemoteError."""
+        if not path or not path.strip():
+            raise RemoteError("目录名不能为空")
+        path = path.strip()
+        result = self.run("mkdir -p %s" % shlex.quote(path), timeout=timeout)
+        if result.code != 0:
+            detail = (result.err or result.out or "").strip()
+            detail = detail.splitlines()[-1] if detail else "退出码 %d" % result.code
+            raise RemoteError("无法创建目录 %s: %s" % (path, detail))
+
     def run_stream(self, command: str, timeout: int = 600,
-                   on_line: Optional[Callable[[str], None]] = None) -> CommandResult:
+                   on_line: Optional[Callable[[str], None]] = None,
+                   on_idle: Optional[Callable[[float], None]] = None,
+                   idle_interval: float = 10.0) -> CommandResult:
         """执行命令并流式回调输出行 (stdout+stderr 合并).
 
         兼容 docker pull 的 \\r 覆盖式进度行: 按 \\n 或 \\r 切分.
+
+        on_idle(elapsed): 无输出持续 idle_interval 秒时周期回调, elapsed 为距
+        上次输出的秒数; 用于心跳提示与静默期取消 (回调抛出的异常会先关闭通道
+        再向上传播).
         """
         self._require_connected()
         _stdin, stdout, stderr = self.client.exec_command(command, timeout=timeout)
@@ -120,24 +153,36 @@ class RemoteHost:
         full = ""
         pending = ""
         deadline = time.monotonic() + timeout
+        last_activity = time.monotonic()
+        next_idle = last_activity + max(idle_interval, 0.0)
         while True:
-            chunk = b""
-            while chan.recv_ready():
-                chunk += chan.recv(65536)
-            while chan.recv_stderr_ready():
-                chunk += chan.recv_stderr(65536)
-            if chunk:
-                decoded = chunk.decode("utf-8", "replace")
-                full += decoded
-                pending = _emit_complete_lines(pending + decoded, on_line)
-            if chan.exit_status_ready() and not chan.recv_ready() and not chan.recv_stderr_ready():
-                break
-            if time.monotonic() >= deadline:
+            try:
+                chunk = b""
+                while chan.recv_ready():
+                    chunk += chan.recv(65536)
+                while chan.recv_stderr_ready():
+                    chunk += chan.recv_stderr(65536)
+                if chunk:
+                    decoded = chunk.decode("utf-8", "replace")
+                    full += decoded
+                    pending = _emit_complete_lines(pending + decoded, on_line)
+                    last_activity = time.monotonic()
+                    next_idle = last_activity + max(idle_interval, 0.0)
+                if chan.exit_status_ready() and not chan.recv_ready() and not chan.recv_stderr_ready():
+                    break
+                if on_idle and time.monotonic() >= next_idle:
+                    elapsed = time.monotonic() - last_activity
+                    next_idle = time.monotonic() + max(idle_interval, 0.0)
+                    on_idle(elapsed)
+                if time.monotonic() >= deadline:
+                    raise RemoteError("命令执行超时 (%ss): %s" % (timeout, command[:100]))
+            except Exception:
+                # 回调 (取消/心跳) 或超时异常: 关闭通道避免悬挂, 再向上传播
                 try:
                     chan.close()
                 except Exception:
                     pass
-                raise RemoteError("命令执行超时 (%ss): %s" % (timeout, command[:100]))
+                raise
             time.sleep(0.02)
         if pending.strip() and on_line:
             on_line(pending.rstrip())

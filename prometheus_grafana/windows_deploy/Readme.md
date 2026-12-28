@@ -15,6 +15,7 @@ prometheus_grafana/windows_deploy/
     │   └── deploy.py     # 8 步部署流水线 + 卸载流程
     └── ui/
         ├── app.py        # 主窗口 (连接/配置/进度/日志/交互)
+        ├── browse.py     # 远端目录浏览对话框 (部署目录选择)
         └── steps.py      # 步骤指示面板组件
 ```
 
@@ -81,14 +82,19 @@ python -m PyInstaller --noconfirm --onefile --windowed --name UCMObsDeploy ^
 ## 软件使用操作步骤
 
 1. 填写远程服务器 SSH 连接信息 (主机、端口、用户名、密码)
-2. 点击 "连接测试" 确认连接正常
-3. 确认容器镜像名称与端口是否正确 (自动从 `docker-compose.yaml` 读取, 可修改)
-4. 填写 vLLM 服务地址 (每行一个, `host:port` 格式)
-5. (可选) 添加自定义 Grafana 面板 JSON / 预选离线镜像包
-6. 点击 "开始部署", 界面逐步显示 8 个步骤的进度与日志
-   (连接 → 环境检查 → 镜像准备 → 生成配置 → 上传 → 启动 → 健康检查 → 完成)
-7. 部署成功后自动打开 Grafana, 也可点击 "打开 Grafana 面板" 按钮
+2. 点击 "连接测试" 确认连接正常 (连接后显示部署目录实际路径与磁盘剩余空间)
+3. 选择镜像获取方式: **联网** (确认镜像名与端口, 自动从 `docker-compose.yaml` 读取, 可修改) 或 **离线** (选择两个镜像包, 界面附可点击下载地址; 部署只导入不 pull; 选包时预检包内镜像名与架构, 无效包当场拒绝)
+4. 选择部署目录 (自配置, 默认 `~/ucm-observability`; 可手输或点 "浏览…" 在远端目录树中选择/新建; 存放配置/面板与监控数据, 建议放数据盘预留 2GB+)
+5. 填写 vLLM 服务地址 (一个服务一个输入框, "+ 添加服务" 增加框; 推荐 `ip:port` 格式, 兼容 `http://ip:port` / `http://ip:port/v1` 自动归一化)
+6. (可选) 添加自定义 Grafana 面板 JSON / 预选离线镜像包 (界面附可点击的下载地址)
+7. 点击 "开始部署", 界面逐步显示 8 个步骤的进度与日志
+   (连接 → 环境检查(含磁盘空间) → 镜像准备 → 生成配置 → 上传 → 启动 → 健康检查 → 完成)
+8. 部署成功后自动打开 Grafana, 也可点击 "打开 Grafana 面板" 按钮
    (默认账号密码 admin / admin)
+
+离线镜像包下载地址 (执行机无法联网时使用):
+- Grafana: https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Grafana
+- Prometheus: https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Prometheus
 
 详细说明 (离线镜像包、端口冲突、卸载、常见问题) 见 `docs/user-guide.md`。
 

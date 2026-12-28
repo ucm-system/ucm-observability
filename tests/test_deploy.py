@@ -8,7 +8,9 @@ import pytest
 import yaml
 
 from ucmobs.core.deploy import (DeployConfig, DeployEvents, DeployPipeline,
-                                Interaction, UninstallFlow, parse_targets)
+                                Interaction, UninstallFlow, format_free_mb,
+                                normalize_target, parse_targets,
+                                resolve_deploy_dir)
 from ucmobs.core.docker import DockerOps
 from ucmobs.core.remote import RemoteHost
 
@@ -85,6 +87,7 @@ def base_handlers(images_output="prom/prometheus:latest\n"):
         "docker --version": FakeExec(out="Docker version 27.0.3\n"),
         "docker compose version": FakeExec(out="Docker Compose version v2.29\n"),
         "echo $HOME": FakeExec(out="/root\n"),
+        "uname": FakeExec(out="x86_64\n"),      # 执行机架构
         "ss -ltn": FakeExec(out=""),
         "docker images": FakeExec(out=images_output),
         "up -d": FakeExec(out="[+] Running 3/3\n", code=0),
@@ -122,6 +125,28 @@ def write_image_tar(tmp_path, name="prom.tar"):
     return str(path)
 
 
+def docker_save_tar(tmp_path, name="prom.tar", tag="prom/prometheus:latest",
+                    arch="amd64"):
+    """构造 docker save 形状的镜像包 (manifest.json + config 含 architecture)."""
+    import io
+    import json
+    import tarfile
+    path = tmp_path / name
+    manifest = json.dumps([{"Config": "cfg.json", "RepoTags": [tag],
+                            "Layers": ["layer/"]}], ensure_ascii=False)
+    config = json.dumps({"architecture": arch, "os": "linux"})
+    with tarfile.open(str(path), "w") as tar:
+        for fname, data in (("manifest.json", manifest), ("cfg.json", config)):
+            info = tarfile.TarInfo(fname)
+            info.size = len(data.encode("utf-8"))
+            tar.addfile(info, io.BytesIO(data.encode("utf-8")))
+        info = tarfile.TarInfo("layer.bin")
+        payload = b"\0" * 512
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+    return str(path)
+
+
 # ------------------------------------------------------------ parse_targets
 
 
@@ -141,6 +166,48 @@ def test_parse_targets_invalid():
         parse_targets("just-a-host")
     with pytest.raises(ValueError, match="格式不正确"):
         parse_targets("host:notaport")
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("10.0.1.9:8000", "10.0.1.9:8000"),
+    ("  10.0.1.9:8000  ", "10.0.1.9:8000"),
+    ("http://10.0.1.9:8000", "10.0.1.9:8000"),
+    ("https://10.0.1.9:8000", "10.0.1.9:8000"),
+    ("http://10.0.1.9:8000/v1", "10.0.1.9:8000"),
+    ("https://10.0.1.9:8000/metrics", "10.0.1.9:8000"),
+    ("[::1]:8000", "[::1]:8000"),
+    ("http://[::1]:8000/v1", "[::1]:8000"),
+])
+def test_normalize_target_accepts_variants(raw, expected):
+    assert normalize_target(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["", "   ", "just-a-host", "host:notaport",
+                                 "http://host", "10.0.0.5:", "http://"])
+def test_normalize_target_rejects_invalid(raw):
+    assert normalize_target(raw) is None
+
+
+# ------------------------------------------------------------ 部署目录解析
+
+
+@pytest.mark.parametrize("deploy_dir,home,expected", [
+    ("~/ucm-observability", "/root", "/root/ucm-observability"),
+    ("~", "/root", "/root"),
+    ("ucm-observability", "/root", "/root/ucm-observability"),
+    ("/data/ucmobs", "/root", "/data/ucmobs"),
+    ("/data/ucmobs/", "/root", "/data/ucmobs"),
+    ("", "/root", "/root"),
+    ("  ~/obs  ", "/home/ops", "/home/ops/obs"),
+])
+def test_resolve_deploy_dir_variants(deploy_dir, home, expected):
+    assert resolve_deploy_dir(deploy_dir, home) == expected
+
+
+def test_format_free_mb():
+    assert format_free_mb(512) == "512MB"
+    assert format_free_mb(2048) == "2.0GB"
+    assert format_free_mb(80000) == "78.1GB"
 
 
 # ------------------------------------------------------------ happy path
@@ -216,6 +283,12 @@ def test_pipeline_staged_prometheus_targets_and_compose(tmp_path):
     assert services["prometheus"]["ports"] == ["19090:9090"]
     assert services["grafana"]["image"] == "grafana/grafana:latest"
     assert services["grafana"]["ports"] == ["13000:3000"]
+    # Prometheus 启动参数含数据保留上限 (时间/容量先到为准)
+    command = services["prometheus"]["command"]
+    assert "--config.file=/etc/prometheus/prometheus.yml" in command
+    assert "--storage.tsdb.path=/prometheus" in command
+    assert "--storage.tsdb.retention.time=15d" in command
+    assert "--storage.tsdb.retention.size=10GB" in command
     for svc, data_dir in (("prometheus", "prom-data"), ("grafana", "grafana-data")):
         volumes = services[svc]["volumes"]
         assert "${PWD}/%s:" % data_dir in " ".join(volumes)
@@ -322,6 +395,61 @@ def test_pipeline_port_conflict_user_accepts_continues():
     assert interaction.asked_confirms == []
 
 
+# ------------------------------------------------------------ 磁盘空间检查
+
+
+def _df_handlers(avail_mb):
+    tail = "/dev/sda1 100000 20000 %d 21%% /\n" % avail_mb
+    return {"df -Pm": FakeExec(
+        out="Filesystem 1M-blocks Used Available Use% Mounted on\n" + tail)}
+
+
+def test_pipeline_env_checks_disk_and_reports_free():
+    handlers = base_handlers()
+    handlers.update(_df_handlers(80000))
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, events=events)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert "磁盘剩余" in events.step_message("env")
+    assert any("部署目录所在磁盘剩余" in m for m, _l in events.logs)
+
+
+def test_pipeline_low_disk_asks_confirmation():
+    handlers = base_handlers()
+    handlers.update(_df_handlers(1024))
+    interaction = ScriptedInteraction(confirms=[False])
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers,
+                                       interaction=interaction, events=events)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "磁盘空间不足" in result.message
+    assert interaction.asked_confirms[0][0] == "磁盘空间不足"
+    assert "10GB" in interaction.asked_confirms[0][1]  # 提示保留上限
+    assert events.status_of("env") == "error"
+    assert events.status_of("images") == "skip"
+
+
+def test_pipeline_low_disk_user_continues():
+    handlers = base_handlers()
+    handlers.update(_df_handlers(1024))
+    interaction = ScriptedInteraction(confirms=[True])
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, interaction=interaction)
+    result = pipeline.run()
+    assert result.ok, result.message
+
+
+def test_pipeline_disk_check_unavailable_warns_and_continues():
+    handlers = base_handlers()
+    handlers["df -Pm"] = FakeExec(out="")  # df 无输出
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, events=events)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert any("跳过空间检查" in m for m, _l in events.logs)
+
+
 # ------------------------------------------------------------ 镜像获取策略
 
 
@@ -370,9 +498,128 @@ def test_pipeline_pull_fails_user_aborts(tmp_path):
 
 
 def test_pipeline_preselected_offline_tar_used_without_pull(tmp_path):
+    """离线模式 + 预选镜像包: 不 pull, 直接上传导入, 全程无交互."""
     handlers = base_handlers(images_output="")  # 镜像不存在
     handlers.pop("docker pull", None)
     handlers.pop("docker images", None)
+    handlers.update(_df_handlers(80000))
+    handlers["images/grafana.tar"] = FakeExec(out="Loaded image: grafana/grafana:latest\n")
+    handlers["images/prom.tar"] = FakeExec(out="Loaded image: prom/prometheus:latest\n")
+    prom_tar = write_image_tar(tmp_path, "prom.tar")
+    graf_tar = write_image_tar(tmp_path, "grafana.tar")
+    execs = [
+        FakeExec(out=""),  # prometheus exists check -> missing
+        FakeExec(out=""),  # grafana exists check -> missing
+    ]
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       offline_mode=True,
+                       offline_tars={"prometheus": prom_tar,
+                                     "grafana": graf_tar})
+    interaction = ScriptedInteraction()
+    pipeline, _, client, _ = build_pipeline(handlers=handlers, execs=execs,
+                                            config=cfg, interaction=interaction)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert interaction.asked_choices == []  # 无交互, 全自动
+    assert not any("docker pull" in cmd for cmd in client.commands)  # 离线绝不 pull
+    assert sum(1 for cmd in client.commands if "docker load" in cmd) == 2
+
+
+def test_pipeline_offline_mode_without_tar_fails_cleanly(tmp_path):
+    """离线模式但未选镜像包且执行机无镜像: 明确报错, 不去 pull."""
+    handlers = base_handlers(images_output="")  # 镜像不存在
+    handlers.pop("docker pull", None)
+    handlers["docker images"] = FakeExec(out="")
+    handlers.update(_df_handlers(80000))
+    events = EventRecorder()
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       offline_mode=True, offline_tars={})
+    pipeline, _, client, _ = build_pipeline(handlers=handlers, events=events,
+                                            config=cfg)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "离线模式" in result.message
+    assert not any("docker pull" in cmd for cmd in client.commands)
+    assert events.status_of("images") == "error"
+
+
+def test_pipeline_corrupt_tar_fails_before_upload(tmp_path):
+    """镜像包不是有效 tar: 上传前即失败, 不白传大文件 (无效包前置拦截)."""
+    handlers = base_handlers(images_output="")  # 镜像不存在 -> 走离线包
+    handlers.pop("docker pull", None)
+    handlers["docker images"] = FakeExec(out="")
+    handlers.update(_df_handlers(80000))
+    handlers["images/p.tar"] = FakeExec(out="Loaded image: prom/prometheus:latest\n")
+    sftp = FakeSFTP()
+    bad_tar = tmp_path / "grafana_corrupt.tar"
+    bad_tar.write_bytes(b"HTML error page instead of a tarball" * 100)
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       offline_mode=True,
+                       offline_tars={"prometheus": write_image_tar(tmp_path, "p.tar"),
+                                     "grafana": str(bad_tar)})
+    pipeline, _, client, _ = build_pipeline(handlers=handlers, config=cfg,
+                                             sftp=sftp)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "无法读取" in result.message
+    # 失败发生在上传前: grafana 坏包没有进 SFTP
+    uploaded = [remote for _local, remote in sftp.puts]
+    assert not any("grafana_corrupt" in r for r in uploaded)
+    assert not any("docker load" in cmd for cmd in client.commands
+                   if "grafana_corrupt" in cmd)
+
+
+def test_pipeline_arch_mismatch_blocked_and_overridable(tmp_path):
+    """镜像包架构 (arm64) 与执行机 (x86_64) 不符: 默认弹窗确认, 拒绝则终止."""
+    handlers = base_handlers(images_output="")
+    handlers.pop("docker pull", None)
+    handlers["docker images"] = FakeExec(out="")
+    handlers.update(_df_handlers(80000))
+    handlers["images/grafana.tar"] = FakeExec(out="Loaded image: grafana/grafana:latest\n")
+    handlers["images/prom.tar"] = FakeExec(out="Loaded image: prom/prometheus:latest\n")
+    prom_tar = docker_save_tar(tmp_path, "prom.tar", arch="amd64")
+    graf_tar = docker_save_tar(tmp_path, "grafana.tar",
+                               tag="grafana/grafana:latest", arch="arm64")
+    cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
+                       offline_mode=True,
+                       offline_tars={"prometheus": prom_tar, "grafana": graf_tar})
+
+    # 拒绝弹窗 -> 终止
+    interaction = ScriptedInteraction(confirms=[False])
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=handlers, config=cfg,
+                                      interaction=interaction, events=events)
+    result = pipeline.run()
+    assert result.ok is False
+    assert "架构不匹配" in result.message
+    assert interaction.asked_confirms and interaction.asked_confirms[0][0] == "镜像架构不匹配"
+    assert events.status_of("images") == "error"
+
+    # 确认继续 -> 完成导入
+    interaction_ok = ScriptedInteraction(confirms=[True])
+    pipeline2, _, client2, _ = build_pipeline(handlers=handlers, config=cfg,
+                                              interaction=interaction_ok)
+    result2 = pipeline2.run()
+    assert result2.ok, result2.message
+    assert sum(1 for cmd in client2.commands if "docker load" in cmd) == 2
+
+
+def test_pipeline_env_step_reports_arch(tmp_path):
+    """环境检查阶段记录执行机架构 (uname), 供镜像包架构比对."""
+    events = EventRecorder()
+    pipeline, _, _, _ = build_pipeline(handlers=base_handlers(), events=events)
+    result = pipeline.run()
+    assert result.ok, result.message
+    assert pipeline._remote_arch == "amd64"
+    assert any("检查执行机 CPU 架构" in msg for _key, msg in events.progress)
+
+
+def test_pipeline_online_mode_ignores_stale_preselection(tmp_path):
+    """联网模式下配置里残留的镜像包路径仍生效 (兼容旧配置/失败弹窗路径)."""
+    handlers = base_handlers(images_output="")
+    handlers.pop("docker pull", None)
+    handlers.pop("docker images", None)
+    handlers.update(_df_handlers(80000))
     handlers["images/grafana.tar"] = FakeExec(out="Loaded image: grafana/grafana:latest\n")
     graf_tar = write_image_tar(tmp_path, "grafana.tar")
     execs = [
@@ -382,20 +629,21 @@ def test_pipeline_preselected_offline_tar_used_without_pull(tmp_path):
         FakeExec(out=""),                            # grafana exists check -> missing
     ]
     cfg = DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"],
-                       offline_tars={"grafana": graf_tar})
+                       offline_tars={"grafana": graf_tar})  # 未设 offline_mode
     interaction = ScriptedInteraction()
     pipeline, _, client, _ = build_pipeline(handlers=handlers, execs=execs,
                                             config=cfg, interaction=interaction)
     result = pipeline.run()
     assert result.ok, result.message
-    assert interaction.asked_choices == []  # 无交互, 全自动
-    assert any("docker pull" in cmd for cmd in client.commands)
-    assert any("docker load" in cmd for cmd in client.commands)
+    assert interaction.asked_choices == []
+    assert any("docker pull" in cmd for cmd in client.commands)  # prometheus 走 pull
+    assert any("docker load" in cmd for cmd in client.commands)  # grafana 走预选包
 
 
 def test_pipeline_pull_success_when_missing(tmp_path):
     handlers = base_handlers(images_output="")  # 不存在
     handlers["docker pull"] = FakeExec(out="Status: Downloaded\n", code=0)
+    handlers.update(_df_handlers(80000))  # 磁盘检查走 handler, 不消耗 FIFO 队列
     # pull 成功后再查 image_exists -> handlers 依旧返回空 -> 会被判定失败!
     # 因此用队列: 第一次查询(存在性) 空, pull 后查询返回存在
     client = FakeSSHClient(handlers={k: v for k, v in handlers.items() if k != "docker images"})
@@ -412,6 +660,7 @@ def test_pipeline_pull_success_when_missing(tmp_path):
     pipeline = DeployPipeline(host, docker, cfg, ScriptedInteraction(), EventRecorder())
     result = pipeline.run()
     assert result.ok, result.message
+    assert any("docker pull prom/prometheus" in cmd for cmd in client.commands)
 
 
 # ------------------------------------------------------------ 启动/健康失败
@@ -469,6 +718,80 @@ def test_pipeline_cancel_before_start():
     assert "已取消" in result.message
     assert events.status_of("connect") == "error"
     assert events.status_of("done") == "skip"
+
+
+def test_pipeline_cancel_during_pull_interrupts():
+    """拉取过程中取消: 第一条 pull 输出即触发取消, 立即中断而非等命令结束."""
+    handlers = base_handlers(images_output="")  # 镜像不存在
+    handlers.update(_df_handlers(80000))
+    handlers["docker pull"] = FakeExec(out="Downloading 10%\nDownloading 20%\n", code=0)
+    client = FakeSSHClient(handlers=handlers)
+    host = RemoteHost(client_factory=lambda *a: client)
+    host.connect("10.0.0.5", 22, "root", "pw")
+    events = EventRecorder()
+    pipeline = DeployPipeline(
+        host, DockerOps(host), DeployConfig(host="10.0.0.5",
+                                            vllm_targets=["10.0.1.9:8000"]),
+        ScriptedInteraction(), events,
+        cancel=lambda: any("docker pull" in cmd for cmd in client.commands),
+    )
+    result = pipeline.run()
+    assert result.cancelled is True
+    assert result.ok is False
+    assert events.status_of("images") == "error"
+    assert any("已取消" in msg for _k, _s, msg in events.ends)
+
+
+PULL_SAMPLE_OUTPUT = (
+    "latest: Pulling from library/grafana\n"
+    "261da4165f1e: Pulling fs layer\n"
+    "261da4165f1e: Downloading [===>    ]  10.2MB/1.02GB\n"
+    "261da4165f1e: Downloading [=======> ] 55.4MB/1.02GB\n"
+    "261da4165f1e: Verifying Checksum\n"
+    "261da4165f1e: Download complete\n"
+    "261da4165f1e: Extracting [========>]  10.2MB/1.02GB\n"
+    "Digest: sha256:0123456789abcdef\n"
+    "Status: Downloaded newer image for grafana/grafana:latest\n"
+)
+
+
+def test_pipeline_pull_milestones_logged_progress_throttled():
+    """pull 里程碑行进主日志; 重复进度行按 5s 节流 (同一批只记一条)."""
+    handlers = base_handlers(images_output="")
+    handlers.update(_df_handlers(80000))
+    handlers["docker pull"] = FakeExec(out=PULL_SAMPLE_OUTPUT, code=0)
+    # pull 后再查存在性需要返回存在: 用队列 (去掉 docker images handler)
+    client = FakeSSHClient(handlers={k: v for k, v in handlers.items()
+                                     if k != "docker images"})
+    client.execs = [
+        FakeExec(out=""),                       # prometheus 存在性 -> missing
+        FakeExec(out="prom/prometheus:latest"),  # pull 后确认
+        FakeExec(out=""),                        # grafana 存在性 -> missing
+        FakeExec(out="grafana/grafana:latest"),  # pull 后确认
+    ]
+    host = RemoteHost(client_factory=lambda *a: client)
+    host.connect("10.0.0.5", 22, "root", "pw")
+    events = EventRecorder()
+    pipeline = DeployPipeline(
+        host, DockerOps(host, log=events.on_log),
+        DeployConfig(host="10.0.0.5", vllm_targets=["10.0.1.9:8000"]),
+        ScriptedInteraction(), events,
+    )
+    result = pipeline.run()
+    assert result.ok, result.message
+
+    log_text = "\n".join(msg for msg, _level in events.logs)
+    # 里程碑全部进主日志
+    assert "Pulling from library/grafana" in log_text
+    assert "Download complete" in log_text
+    assert "Digest: sha256:0123456789abcdef" in log_text
+    assert "Status: Downloaded newer image" in log_text
+    # 噪音行 (Pulling fs/Downloading/Verifying/Extracting) 同批内被 5s 节流:
+    # 仅每轮 pull 的第一条 ("Pulling fs layer") 进主日志, 其余被抑制
+    assert log_text.count("Pulling fs layer") == 2  # 两轮 pull 各一条
+    assert log_text.count("Downloading [") == 0
+    assert log_text.count("Verifying Checksum") == 0
+    assert log_text.count("Extracting [") == 0
 
 
 def test_pipeline_reuses_existing_connection():

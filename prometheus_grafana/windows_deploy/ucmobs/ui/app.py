@@ -23,10 +23,12 @@ import tkinter as tk
 
 from ..core.dashboards import validate_dashboard_file
 from ..core.deploy import (DeployConfig, DeployEvents, DeployPipeline,
-                           Interaction, UninstallFlow, parse_targets)
-from ..core.docker import DockerOps
+                           Interaction, UninstallFlow, format_free_mb,
+                           normalize_target, resolve_deploy_dir)
+from ..core.docker import DockerError, DockerOps, peek_tar
 from ..core.remote import RemoteHost
 from ..resources import compose_defaults
+from .browse import RemoteDirBrowser
 
 try:
     import paramiko  # noqa: F401
@@ -183,6 +185,10 @@ class DeployApp(tk.Tk):
         self._load_defaults()
         self._load_saved_config()
 
+        self.title("UCM Observability 一键部署")
+        self.geometry("1080x680")
+        self.minsize(900, 620)
+
         self.log("欢迎使用 UCM Observability 部署工具")
         self.log("流程: 连接执行机 -> 检查环境 -> 准备镜像 -> 生成配置 -> 上传 -> 启动 -> 健康检查")
         if not getattr(sys, "frozen", False) and (paramiko is None or yaml is None):
@@ -193,14 +199,40 @@ class DeployApp(tk.Tk):
     # ------------------------------------------------------------ UI 构建
 
     def _build_ui(self):
+        # 两列布局: 左列 (SSH + 部署配置, 可滚动), 右列 (部署进度 + 日志)
         main = ttk.Frame(self, padding=10)
         main.pack(fill="both", expand=True)
-        main.columnconfigure(0, weight=1)
-        row = 0
+        main.columnconfigure(0, weight=5, minsize=430)
+        main.columnconfigure(1, weight=6, minsize=380)
+        main.rowconfigure(0, weight=1)
+
+        # -- 左列: 滚动容器 (小屏幕下配置区放不下时滚轮滑动)
+        left = ttk.Frame(main)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(0, weight=1)
+        self.canvas = tk.Canvas(left, highlightthickness=0)
+        self.vsb_left = ttk.Scrollbar(left, orient="vertical",
+                                      command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.vsb_left.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.vsb_left.grid(row=0, column=1, sticky="ns")
+        try:
+            self.canvas.configure(bg=ttk.Style().lookup("TFrame", "background")
+                                  or "SystemButtonFace")
+        except Exception:
+            pass
+        inner = ttk.Frame(self.canvas)
+        self._left_inner = inner
+        self._canvas_win = self.canvas.create_window((0, 0), window=inner,
+                                                     anchor="nw")
+        inner.bind("<Configure>", self._on_inner_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.bind_all("<MouseWheel>", self._on_mousewheel)
 
         # -- SSH 连接区
-        conn = ttk.LabelFrame(main, text="SSH 连接 (执行机)", padding=8)
-        conn.grid(row=row, column=0, sticky="ew"); row += 1
+        conn = ttk.LabelFrame(inner, text="SSH 连接 (执行机)", padding=8)
+        conn.pack(fill="x")
         conn.columnconfigure(1, weight=1)
         conn.columnconfigure(3, weight=1)
 
@@ -238,8 +270,8 @@ class DeployApp(tk.Tk):
             row=2, column=3, sticky="e")
 
         # -- 部署配置区
-        cfg = ttk.LabelFrame(main, text="部署配置", padding=8)
-        cfg.grid(row=row, column=0, sticky="ew", pady=(8, 0)); row += 1
+        cfg = ttk.LabelFrame(inner, text="部署配置", padding=8)
+        cfg.pack(fill="x", pady=(8, 0))
         cfg.columnconfigure(1, weight=1)
         cfg.columnconfigure(3, weight=1)
 
@@ -248,48 +280,123 @@ class DeployApp(tk.Tk):
         self.var_port_prom = tk.StringVar()
         self.var_port_graf = tk.StringVar()
         self.var_deploy_dir = tk.StringVar(value="~/ucm-observability")
+        self.var_offline = tk.BooleanVar(value=False)
+        self.offline_tars = {}
 
-        ttk.Label(cfg, text="Prometheus 镜像:").grid(row=0, column=0, sticky="w")
-        ttk.Entry(cfg, textvariable=self.var_img_prom).grid(
-            row=0, column=1, sticky="ew", padx=6, pady=3)
-        ttk.Label(cfg, text="端口:").grid(row=0, column=2, sticky="e")
-        ttk.Entry(cfg, textvariable=self.var_port_prom, width=7).grid(
-            row=0, column=3, sticky="w", padx=6, pady=3)
-        ttk.Label(cfg, text="Grafana 镜像:").grid(row=1, column=0, sticky="w")
-        ttk.Entry(cfg, textvariable=self.var_img_graf).grid(
-            row=1, column=1, sticky="ew", padx=6, pady=3)
-        ttk.Label(cfg, text="端口:").grid(row=1, column=2, sticky="e")
-        ttk.Entry(cfg, textvariable=self.var_port_graf, width=7).grid(
-            row=1, column=3, sticky="w", padx=6, pady=3)
-        ttk.Label(cfg, text="部署目录:").grid(row=2, column=0, sticky="w")
-        ttk.Entry(cfg, textvariable=self.var_deploy_dir).grid(
-            row=2, column=1, sticky="ew", padx=6, pady=3)
+        # 镜像获取方式: 联网 pull / 离线导入 (显式二选一, 避免混填镜像名与镜像包)
+        mode_frame = ttk.Frame(cfg)
+        mode_frame.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 2))
+        ttk.Label(mode_frame, text="镜像获取方式:").pack(side="left")
+        ttk.Radiobutton(mode_frame, text="联网: 自动 docker pull",
+                        value=False, variable=self.var_offline,
+                        command=self._apply_image_mode).pack(side="left", padx=(6, 0))
+        ttk.Radiobutton(mode_frame, text="离线: 导入本地镜像包",
+                        value=True, variable=self.var_offline,
+                        command=self._apply_image_mode).pack(side="left", padx=(6, 0))
 
-        # 离线镜像包
-        tar_frame = ttk.Frame(cfg)
-        tar_frame.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+        # 镜像名 (联网) 与 离线包选择 (离线) 占同一网格位, 按模式互斥切换; 端口常显
         self.var_tar_prom = tk.StringVar(value="")
         self.var_tar_graf = tk.StringVar(value="")
-        ttk.Label(tar_frame, text="离线镜像包(可选):").pack(side="left")
-        ttk.Button(tar_frame, text="Prometheus 包…",
-                   command=lambda: self._on_pick_tar("prometheus")).pack(side="left", padx=(6, 0))
-        ttk.Label(tar_frame, textvariable=self.var_tar_prom, foreground="#666666").pack(
-            side="left", padx=(4, 0))
-        ttk.Button(tar_frame, text="Grafana 包…",
-                   command=lambda: self._on_pick_tar("grafana")).pack(side="left", padx=(16, 0))
-        ttk.Label(tar_frame, textvariable=self.var_tar_graf, foreground="#666666").pack(
-            side="left", padx=(4, 0))
+        self.frm_img_online = {}
+        self.frm_img_offline = {}
+        image_rows = [
+            (1, "prometheus", "Prometheus 镜像:", self.var_img_prom,
+             self.var_tar_prom, self.var_port_prom),
+            (2, "grafana", "Grafana 镜像:", self.var_img_graf,
+             self.var_tar_graf, self.var_port_graf),
+        ]
+        for row, svc, label_text, img_var, tar_var, port_var in image_rows:
+            online = ttk.Frame(cfg)
+            online.grid(row=row, column=0, columnspan=2, sticky="ew")
+            ttk.Label(online, text=label_text).pack(side="left")
+            ttk.Entry(online, textvariable=img_var).pack(
+                side="left", fill="x", expand=True, padx=(6, 0))
+            self.frm_img_online[svc] = online
 
-        # vLLM 目标
-        ttk.Label(cfg, text="vLLM 服务地址 (每行一个, host:port):").grid(
-            row=4, column=0, columnspan=4, sticky="w", pady=(8, 0))
-        self.txt_targets = tk.Text(cfg, height=3, font=("Consolas", 10), wrap="none")
-        self.txt_targets.insert("1.0", "host.docker.internal:8000")
-        self.txt_targets.grid(row=5, column=0, columnspan=4, sticky="ew", padx=6, pady=3)
+            offline = ttk.Frame(cfg)
+            offline.grid(row=row, column=0, columnspan=2, sticky="ew")
+            ttk.Button(offline, text="选择 %s 镜像包…" % svc.capitalize(),
+                       command=lambda s=svc: self._on_pick_tar(s)).pack(side="left")
+            ttk.Label(offline, textvariable=tar_var,
+                      foreground="#666666").pack(side="left", padx=(4, 0))
+            self.frm_img_offline[svc] = offline
+
+            ttk.Label(cfg, text="端口:").grid(row=row, column=2, sticky="e")
+            ttk.Entry(cfg, textvariable=port_var, width=7).grid(
+                row=row, column=3, sticky="w", padx=6, pady=3)
+
+        # 离线镜像包下载链接 (可直接点击打开; 仅离线模式显示)
+        tar_hint = ttk.Frame(cfg)
+        tar_hint.grid(row=3, column=0, columnspan=4, sticky="w", padx=6)
+        ttk.Label(tar_hint, text="离线镜像包下载地址:", foreground="#666666").pack(
+            side="left")
+        self.tar_hint_links = []
+        for name, url in (("Prometheus", IMAGE_DOWNLOAD_URLS["prometheus"]),
+                          ("Grafana", IMAGE_DOWNLOAD_URLS["grafana"])):
+            link = ttk.Label(tar_hint, text=url, foreground="#0a6cc9",
+                             cursor="hand2")
+            link.pack(side="left", padx=(8, 0))
+            link.bind("<Button-1>",
+                      lambda _e, u=url: webbrowser.open(u))
+            self.tar_hint_links.append(link)
+            ttk.Label(tar_hint, text="(%s)" % name, foreground="#666666").pack(
+                side="left", padx=(2, 0))
+        self.tar_hint_frame = tar_hint
+        # 默认联网模式: 收起离线区
+        self._apply_image_mode()
+
+        # 部署目录 (可手输, 也可浏览远端目录选择)
+        ttk.Label(cfg, text="部署目录:").grid(row=4, column=0, sticky="w")
+        dir_row = ttk.Frame(cfg)
+        dir_row.grid(row=4, column=1, sticky="ew", padx=6, pady=3)
+        dir_row.columnconfigure(0, weight=1)
+        self.ent_deploy_dir = ttk.Entry(dir_row, textvariable=self.var_deploy_dir)
+        self.ent_deploy_dir.grid(row=0, column=0, sticky="ew")
+        self.btn_browse_dir = ttk.Button(dir_row, text="浏览…", width=10,
+                                         command=self._on_browse_dir)
+        self.btn_browse_dir.grid(row=0, column=1, sticky="e", padx=(6, 0))
+        self.ent_deploy_dir.bind("<FocusOut>",
+                                 lambda _e: self._refresh_dir_info_async())
+        self.lbl_dir_hint = ttk.Label(
+            cfg,
+            text="用途: 存放 docker-compose.yaml / prometheus.yml / 面板 JSON 与监控数据 "
+                 "(prom-data, grafana-data); 离线镜像包导入后自动删除. "
+                 "可手输或点 \"浏览…\" 在执行机上选择/新建目录; 支持 ~ 与绝对路径, "
+                 "建议放数据盘并预留 2GB 以上 (如 /data/ucm-observability)",
+            foreground="#666666", wraplength=680, justify="left")
+        self.lbl_dir_hint.grid(row=5, column=0, columnspan=4, sticky="w", padx=6)
+        self.var_dir_info = tk.StringVar(
+            value="连接执行机后将显示实际部署路径与磁盘剩余空间")
+        ttk.Label(cfg, textvariable=self.var_dir_info,
+                  foreground="#0a6cc9").grid(
+            row=6, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
+
+        # vLLM 目标 (一个服务一个输入框, 避免用户手动换行)
+        ttk.Label(cfg, text="vLLM 服务地址 (一个服务一个输入框):").grid(
+            row=7, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        self.frm_targets = ttk.Frame(cfg)
+        self.frm_targets.grid(row=8, column=0, columnspan=4, sticky="ew", padx=6)
+        self.target_rows = []
+        self._add_target_row(self.DEFAULT_TARGET)
+
+        target_tools = ttk.Frame(cfg)
+        target_tools.grid(row=9, column=0, columnspan=4, sticky="w", padx=6, pady=(2, 0))
+        ttk.Button(target_tools, text="+ 添加服务", width=10,
+                   command=self._on_add_target).pack(side="left")
+        self.lbl_target_hint = ttk.Label(
+            target_tools,
+            text="格式: 推荐 ip:port (例 10.0.1.9:8000); 兼容 http://ip:port 与 "
+                 "http://ip:port/v1, 自动归一化",
+            foreground="#666666")
+        self.lbl_target_hint.pack(side="left", padx=(8, 0))
+        ttk.Label(cfg, text="指标固定从服务 /metrics 采集 (/v1 是 OpenAI API 路径, 无需填写); "
+                            "vLLM 与执行机同机时填 host.docker.internal:8000",
+                  foreground="#666666").grid(
+            row=10, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
 
         # 自定义面板
         dash_frame = ttk.Frame(cfg)
-        dash_frame.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        dash_frame.grid(row=11, column=0, columnspan=4, sticky="ew", pady=(6, 0))
         ttk.Label(dash_frame, text="自定义面板 JSON (可选, 部署时一并导入):").pack(side="left")
         ttk.Button(dash_frame, text="添加文件…", command=self._on_add_dashboards).pack(
             side="left", padx=(8, 0))
@@ -297,20 +404,38 @@ class DeployApp(tk.Tk):
             side="left", padx=(4, 0))
         self.lst_dashboards = tk.Listbox(cfg, height=3, selectmode=tk.EXTENDED,
                                          exportselection=False, font=("Consolas", 9))
-        self.lst_dashboards.grid(row=7, column=0, columnspan=4, sticky="ew", padx=6, pady=3)
+        self.lst_dashboards.grid(row=12, column=0, columnspan=4, sticky="ew", padx=6, pady=3)
+
+        # -- 右列: 部署进度 + 日志
+        right = ttk.Frame(main)
+        right.grid(row=0, column=1, sticky="nsew")
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(1, weight=1)
 
         # -- 部署进度区
-        progress = ttk.LabelFrame(main, text="部署进度", padding=8)
-        progress.grid(row=row, column=0, sticky="ew", pady=(8, 0)); row += 1
+        progress = ttk.LabelFrame(right, text="部署进度", padding=8)
+        progress.grid(row=0, column=0, sticky="ew")
         progress.columnconfigure(0, weight=1)
         from .steps import StepPanel
         self.step_panel = StepPanel(progress)
         self.step_panel.set_steps(DeployPipeline.STEPS)
         self.step_panel.grid(row=0, column=0, sticky="ew")
 
-        # -- 操作区
+        # -- 日志区
+        log_frame = ttk.LabelFrame(right, text="日志", padding=4)
+        log_frame.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
+        log_frame.columnconfigure(0, weight=1)
+        log_frame.rowconfigure(0, weight=1)
+
+        self.txt_log = scrolledtext.ScrolledText(
+            log_frame, state="disabled", height=12, font=("Consolas", 9), wrap="word")
+        for tag, opts in LOG_TAGS.items():
+            self.txt_log.tag_configure(tag, **opts)
+        self.txt_log.grid(row=0, column=0, sticky="nsew")
+
+        # -- 操作区 (横跨两列)
         actions = ttk.Frame(main)
-        actions.grid(row=row, column=0, sticky="ew", pady=(10, 0)); row += 1
+        actions.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         self.btn_deploy = ttk.Button(actions, text="开始部署", command=self._on_deploy)
         self.btn_deploy.pack(side="left")
         self.btn_cancel = ttk.Button(actions, text="取消", command=self._on_cancel, state="disabled")
@@ -323,25 +448,35 @@ class DeployApp(tk.Tk):
         ttk.Button(actions, text="清空日志", command=self._on_clear_log).pack(side="right")
         ttk.Button(actions, text="导出日志…", command=self._on_export_log).pack(side="right", padx=(8, 0))
 
-        # -- 日志区
-        log_frame = ttk.LabelFrame(main, text="日志", padding=4)
-        log_frame.grid(row=row, column=0, sticky="nsew", pady=(8, 0)); row += 1
-        log_frame.columnconfigure(0, weight=1)
-        log_frame.rowconfigure(0, weight=1)
-        main.rowconfigure(log_frame.grid_info()["row"], weight=1)
-
-        self.txt_log = scrolledtext.ScrolledText(
-            log_frame, state="disabled", height=14, font=("Consolas", 9), wrap="word")
-        for tag, opts in LOG_TAGS.items():
-            self.txt_log.tag_configure(tag, **opts)
-        self.txt_log.grid(row=0, column=0, sticky="nsew")
-
         # -- 状态栏
         self.var_status = tk.StringVar(value="就绪")
         status = ttk.Label(self, textvariable=self.var_status, relief="sunken", anchor="w")
         status.pack(fill="x", side="bottom")
 
     # ------------------------------------------------------------ 基础辅助
+
+    def _on_inner_configure(self, _event):
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def _on_canvas_configure(self, event):
+        # 内层框架随画布等宽, 输入框才能水平拉伸
+        self.canvas.itemconfigure(self._canvas_win, width=event.width)
+
+    def _left_scrollable(self) -> bool:
+        """左列内容是否超出视口 (即需要滚动)."""
+        first, last = self.canvas.yview()
+        return first > 0.0 or last < 1.0
+
+    def _on_mousewheel(self, event):
+        """指针在左列区域且内容可滚动时滚轮滚动左列; 其余区域不干预 (日志区自带滚动)."""
+        if not self._left_scrollable():
+            return
+        canvas = self.canvas
+        x, y = event.x_root, event.y_root
+        if not (canvas.winfo_rootx() <= x <= canvas.winfo_rootx() + canvas.winfo_width()
+                and canvas.winfo_rooty() <= y <= canvas.winfo_rooty() + canvas.winfo_height()):
+            return
+        canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
     def post(self, func, *args):
         """线程安全地在主线程执行."""
@@ -412,10 +547,16 @@ class DeployApp(tk.Tk):
         if data.get("username"):
             self.var_user.set(data["username"])
         if data.get("targets"):
-            self.txt_targets.delete("1.0", "end")
-            self.txt_targets.insert("1.0", "\n".join(data["targets"]))
+            self._set_targets(data["targets"])
         if data.get("deploy_dir"):
             self.var_deploy_dir.set(data["deploy_dir"])
+        if "offline_mode" in data:
+            self.var_offline.set(bool(data["offline_mode"]))
+        for svc, path in (data.get("offline_tars") or {}).items():
+            if svc not in ("prometheus", "grafana"):
+                continue
+            if path and os.path.isfile(path):
+                self._set_tar_path(svc, path)
         for name, var in (("prometheus_image", self.var_img_prom),
                           ("grafana_image", self.var_img_graf),
                           ("prometheus_port", self.var_port_prom),
@@ -424,18 +565,31 @@ class DeployApp(tk.Tk):
                 var.set(str(data[name]))
         for path in data.get("custom_dashboards") or []:
             self._add_dashboard(path, quiet=True)
+        self._apply_image_mode()
+
+    def _set_tar_path(self, svc, path, architecture=None):
+        """记录镜像包路径并更新展示文本 (选包与配置回填共用)."""
+        size_mb = os.path.getsize(path) / (1024.0 * 1024.0)
+        var = self.var_tar_prom if svc == "prometheus" else self.var_tar_graf
+        text = "%s (%.1f MB" % (os.path.basename(path), size_mb)
+        if architecture:
+            text += ", %s 架构" % architecture
+        var.set(text + ")")
+        self.offline_tars[svc] = path
 
     def _save_config(self):
         data = {
             "host": self.var_host.get().strip(),
             "port": self.var_port.get().strip(),
             "username": self.var_user.get().strip(),
-            "targets": self._targets_text().splitlines(),
+            "targets": self._target_values(),
             "deploy_dir": self.var_deploy_dir.get().strip(),
             "prometheus_image": self.var_img_prom.get().strip(),
             "grafana_image": self.var_img_graf.get().strip(),
             "prometheus_port": self.var_port_prom.get().strip(),
             "grafana_port": self.var_port_graf.get().strip(),
+            "offline_mode": self.var_offline.get(),
+            "offline_tars": dict(self.offline_tars),
             "custom_dashboards": list(self._custom_dashboard_paths()),
         }
         try:
@@ -444,8 +598,71 @@ class DeployApp(tk.Tk):
         except Exception as exc:
             self.log("保存配置失败: %s" % exc, "warn")
 
-    def _targets_text(self):
-        return self.txt_targets.get("1.0", "end").strip()
+    # ------------------------------------------------------------ vLLM 服务地址行
+
+    MAX_TARGET_ROWS = 16
+    DEFAULT_TARGET = "host.docker.internal:8000"
+
+    def _add_target_row(self, value=""):
+        """追加一行服务地址输入框 (超过上限忽略), 返回该行记录."""
+        if len(self.target_rows) >= self.MAX_TARGET_ROWS:
+            self.log("最多支持 %d 个 vLLM 服务地址" % self.MAX_TARGET_ROWS, "warn")
+            return None
+        row_frame = ttk.Frame(self.frm_targets)
+        row_frame.pack(fill="x", pady=(2, 0))
+        var = tk.StringVar(value=value or "")
+        entry = tk.Entry(row_frame, textvariable=var, font=("Consolas", 10))
+        entry.pack(side="left", fill="x", expand=True)
+        ttk.Button(row_frame, text="✕", width=3,
+                   command=lambda: self._on_remove_target(row_frame)).pack(
+            side="left", padx=(4, 0))
+        record = {"frame": row_frame, "var": var, "entry": entry,
+                  "orig_bg": entry.cget("bg")}
+        entry.bind("<FocusOut>", lambda _e, r=record: self._validate_target_row(r))
+        self.target_rows.append(record)
+        return record
+
+    def _on_add_target(self):
+        if self.busy:
+            return
+        record = self._add_target_row("")
+        if record is not None:
+            record["entry"].focus_set()
+
+    def _on_remove_target(self, row_frame):
+        if self.busy:
+            return
+        if len(self.target_rows) <= 1:
+            # 只剩一行时清空内容而不是移除输入框
+            self.target_rows[0]["var"].set("")
+            self._validate_target_row(self.target_rows[0])
+            return
+        self.target_rows = [r for r in self.target_rows
+                            if r["frame"] is not row_frame]
+        row_frame.destroy()
+
+    def _validate_target_row(self, record):
+        """失焦即时校验; 非法输入标红提示."""
+        value = record["var"].get().strip()
+        if not value or normalize_target(value) is not None:
+            record["entry"].configure(bg=record["orig_bg"])
+        else:
+            record["entry"].configure(bg="#ffdddd")
+
+    def _target_values(self):
+        """收集全部非空服务地址 (已去首尾空白)."""
+        return [row["var"].get().strip() for row in self.target_rows
+                if row["var"].get().strip()]
+
+    def _set_targets(self, values):
+        """用地址列表重建输入行 (配置回填用)."""
+        for record in list(self.target_rows):
+            record["frame"].destroy()
+        self.target_rows = []
+        for value in values or []:
+            self._add_target_row(value)
+        if not self.target_rows:
+            self._add_target_row(self.DEFAULT_TARGET)
 
     def _custom_dashboard_paths(self):
         return [self.lst_dashboards.get(idx).split("  ←  ")[-1]
@@ -513,6 +730,7 @@ class DeployApp(tk.Tk):
             docker = DockerOps(self.remote, log=self.log)
             version = docker.check_docker()
             self.post(self.set_status, "已连接 %s@%s (%s)" % (user, host, version))
+            self._refresh_dir_info()
         except Exception as exc:
             self.log("连接失败: %s" % exc, "error")
             self.post(self.var_conn_state.set, "连接失败")
@@ -524,10 +742,105 @@ class DeployApp(tk.Tk):
             return
         self.remote.close()
         self.var_conn_state.set("未连接")
+        self.var_dir_info.set("连接执行机后将显示实际部署路径与磁盘剩余空间")
         self.set_status("已断开连接")
         self.log("已断开连接")
 
+    # ------------------------------------------------------------ 部署目录信息
+
+    def _refresh_dir_info_async(self):
+        """部署目录输入框失焦时, 后台刷新实际路径与磁盘剩余空间."""
+        if self.busy or not self.remote.is_connected():
+            return
+        threading.Thread(target=self._refresh_dir_info, daemon=True).start()
+
+    def _refresh_dir_info(self):
+        """解析部署目录绝对路径并查询磁盘剩余空间, 更新提示标签."""
+        try:
+            docker = DockerOps(self.remote)
+            home = docker.home_dir()
+            resolved = resolve_deploy_dir(self.var_deploy_dir.get(), home)
+            free_mb = docker.disk_free_mb(resolved)
+            if free_mb < 0:
+                self.post(self.var_dir_info.set, "将部署到: %s" % resolved)
+            elif free_mb < 2048:
+                self.post(self.var_dir_info.set,
+                          "将部署到: %s (磁盘仅剩 %s, 建议更换部署目录!)"
+                          % (resolved, format_free_mb(free_mb)))
+            else:
+                self.post(self.var_dir_info.set,
+                          "将部署到: %s (磁盘剩余 %s)"
+                          % (resolved, format_free_mb(free_mb)))
+        except Exception as exc:
+            self.post(self.var_dir_info.set, "部署目录解析失败: %s" % exc)
+
+    # ------------------------------------------------------------ 部署目录浏览
+
+    def _on_browse_dir(self):
+        """打开远端目录浏览器选部署目录; 未连接时先用当前凭据自动连接."""
+        if self.busy:
+            return
+        host = self.var_host.get().strip()
+        user = self.var_user.get().strip()
+        if not host or not user:
+            messagebox.showerror("缺少信息", "请先填写执行机主机地址和用户名")
+            return
+        self.set_status("正在打开远端目录浏览...")
+        threading.Thread(target=self._worker_browse_dir, daemon=True).start()
+
+    def _worker_browse_dir(self):
+        """后台确保 SSH 连接并解析 home/初始目录, 再回到主线程开对话框."""
+        try:
+            if not self._ensure_deps():
+                self.post(self.set_status, "依赖缺失")
+                return
+            if not self.remote.is_connected():
+                host = self.var_host.get().strip()
+                port = int(self.var_port.get().strip() or "22")
+                user = self.var_user.get().strip()
+                password = self.var_password.get()
+                self.log("正在连接 %s@%s:%s ..." % (user, host, port))
+                self.remote.close()
+                self.remote.connect(host, port, user, password)
+                self.log("SSH 连接成功", "ok")
+                self.post(self.var_conn_state.set, "已连接 %s@%s" % (user, host))
+            home = DockerOps(self.remote).home_dir()
+            initial = resolve_deploy_dir(self.var_deploy_dir.get(), home)
+            self.post(self._open_dir_browser, home, initial)
+        except Exception as exc:
+            self.log("无法打开目录浏览: %s" % exc, "error")
+            self.post(self.set_status, "目录浏览失败")
+            self.notify("无法浏览目录",
+                        "连接/浏览执行机目录失败:\n%s\n\n请核对主机地址、端口、"
+                        "用户名与密码 (可先点 \"连接测试\")" % exc, "error")
+
+    def _open_dir_browser(self, home, initial):
+        """主线程打开远端目录浏览器 (连接与 home 已就绪)."""
+        if self.busy:
+            return
+
+        def _chosen(path):
+            self.var_deploy_dir.set(path)
+            self.log("部署目录已选择: %s" % path)
+            self.set_status("部署目录: %s" % path)
+            self._refresh_dir_info_async()
+
+        RemoteDirBrowser(self, remote=self.remote, home=home, initial=initial,
+                         on_choose=_chosen)
+
     # ------------------------------------------------------------ 离线镜像包
+
+    def _apply_image_mode(self):
+        """按联网/离线模式切换镜像名输入与镜像包选择区 (互斥, 端口常显)."""
+        offline = self.var_offline.get()
+        for frame in self.frm_img_online.values():
+            frame.grid_remove() if offline else frame.grid()
+        for frame in self.frm_img_offline.values():
+            frame.grid() if offline else frame.grid_remove()
+        if offline:
+            self.tar_hint_frame.grid()
+        else:
+            self.tar_hint_frame.grid_remove()
 
     def _on_pick_tar(self, svc):
         if self.busy:
@@ -538,10 +851,21 @@ class DeployApp(tk.Tk):
         )
         if not path:
             return
-        size_mb = os.path.getsize(path) / (1024.0 * 1024.0)
-        var = self.var_tar_prom if svc == "prometheus" else self.var_tar_graf
-        var.set("%s (%.1f MB)" % (os.path.basename(path), size_mb))
-        self.log("已预选 %s 离线镜像包: %s (%.1f MB)" % (svc, path, size_mb))
+        path = os.path.normpath(path)
+        if not os.path.isfile(path):
+            messagebox.showerror("文件不存在", "所选镜像包不存在: %s" % path)
+            return
+        # 选包即预检: 无效的包当场拒绝, 损坏包不上传 (真实反馈: diffID 报错)
+        try:
+            info = peek_tar(path)
+        except DockerError as exc:
+            messagebox.showerror("镜像包无效", "%s\n\n文件: %s" % (exc, path))
+            return
+        # 真正保存路径, 部署时直接使用 (不再仅作展示)
+        self._set_tar_path(svc, path, architecture=info.architecture)
+        self.log("已选择 %s 离线镜像包: %s" % (svc, path))
+        self.log("包内镜像: %s (架构: %s)"
+                 % (info.repo_tag or "未知", info.architecture or "未知"))
 
     # ------------------------------------------------------------ 自定义面板
 
@@ -576,10 +900,18 @@ class DeployApp(tk.Tk):
     # ------------------------------------------------------------ 部署
 
     def _collect_config(self):
-        try:
-            targets = parse_targets(self._targets_text())
-        except ValueError as exc:
-            raise ValueError(str(exc))
+        targets = []
+        for index, value in enumerate(self._target_values(), start=1):
+            cleaned = normalize_target(value)
+            if cleaned is None:
+                for record in self.target_rows:
+                    if record["var"].get().strip() == value:
+                        record["entry"].configure(bg="#ffdddd")
+                raise ValueError(
+                    "第 %d 个 vLLM 服务地址格式不正确: %s\n"
+                    "推荐 ip:port (例 10.0.1.9:8000); 也兼容 http://ip:port 或 "
+                    "http://ip:port/v1 (自动归一化)" % (index, value))
+            targets.append(cleaned)
         return DeployConfig(
             host=self.var_host.get().strip(),
             port=int(self.var_port.get().strip() or "22"),
@@ -592,12 +924,18 @@ class DeployApp(tk.Tk):
             vllm_targets=targets,
             deploy_dir=self.var_deploy_dir.get().strip() or "~/ucm-observability",
             custom_dashboards=list(self._custom_dashboard_paths()),
+            offline_mode=self.var_offline.get(),
             offline_tars=self._collect_offline_tars(),
         )
 
     def _collect_offline_tars(self):
+        """离线模式下返回已选且存在的镜像包路径 (联网模式忽略镜像包)."""
+        if not self.var_offline.get():
+            return {}
         tars = {}
-        # 界面仅保存展示文本, 实际路径在部署时重新选择 (交互钩子兜底)
+        for svc, path in self.offline_tars.items():
+            if path and os.path.isfile(path):
+                tars[svc] = path
         return tars
 
     def _on_deploy(self):
@@ -612,13 +950,33 @@ class DeployApp(tk.Tk):
             messagebox.showerror("缺少信息", "请填写执行机主机地址和用户名")
             return
         if not config.vllm_targets:
-            messagebox.showerror("缺少 vLLM 地址", "请至少填写一个 vLLM 服务地址 (host:port)")
+            messagebox.showerror("缺少 vLLM 地址", "请至少填写一个 vLLM 服务地址 (ip:port)")
             return
+        if config.offline_mode:
+            missing = [svc for svc in ("prometheus", "grafana")
+                       if not config.offline_tars.get(svc)]
+            if missing:
+                messagebox.showerror(
+                    "缺少离线镜像包",
+                    "离线模式下需要先选择: %s 的本地镜像包\n"
+                    "(镜像不在执行机上时无法部署, 可点击界面中的下载地址获取)"
+                    % "、".join(missing))
+                return
+        else:
+            empty = [name for name, value in
+                     (("Prometheus", config.prometheus_image),
+                      ("Grafana", config.grafana_image)) if not value]
+            if empty:
+                messagebox.showerror(
+                    "缺少镜像名", "联网模式下需要填写: %s 的镜像名" % "、".join(empty))
+                return
         self._save_config()
         self.cancel_event.clear()
         self._set_busy(True)
         self.step_panel.set_steps(DeployPipeline.STEPS)
         self.log("==== 开始部署 ====")
+        self.log("镜像获取方式: %s" % ("离线导入本地镜像包" if config.offline_mode
+                                      else "联网自动 docker pull"))
         self.log("执行机: %s@%s:%s  目标: %s"
                  % (config.username, config.host, config.port,
                     ", ".join(config.vllm_targets)))
@@ -721,16 +1079,13 @@ class DeployApp(tk.Tk):
 
     def _current_remote_dir(self):
         deploy_dir = self.var_deploy_dir.get().strip() or "~/ucm-observability"
-        if deploy_dir.startswith("~") or not deploy_dir.startswith("/"):
-            # 相对路径由 home 解析; 卸载前统一展开
-            try:
-                home = DockerOps(self.remote).home_dir()
-            except Exception:
-                home = ""
-            if deploy_dir.startswith("~"):
-                return home + deploy_dir[1:]
-            return (home + "/" + deploy_dir.lstrip("/")) if home else deploy_dir
-        return deploy_dir
+        if deploy_dir.startswith("/"):
+            return deploy_dir.rstrip("/") or "/"
+        try:
+            home = DockerOps(self.remote).home_dir()
+        except Exception:
+            return deploy_dir
+        return resolve_deploy_dir(deploy_dir, home)
 
     # ------------------------------------------------------------ 日志
 

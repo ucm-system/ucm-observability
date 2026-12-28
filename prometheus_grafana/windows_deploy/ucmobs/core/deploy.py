@@ -15,6 +15,7 @@ import re
 import shlex
 import shutil
 import tempfile
+import time
 import traceback
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
@@ -24,11 +25,19 @@ import yaml
 from ..resources import (DASHBOARDS_DIR, DATASOURCE_YML, PROVIDER_YML,
                          load_compose_template, load_prometheus_template)
 from .dashboards import collect_dashboards, write_dashboards
-from .docker import DockerOps, LineDeduper, excerpt, normalize_image
+from .docker import (DockerError, DockerOps, excerpt, normalize_image,
+                     peek_tar)
 
 TARGET_RE = re.compile(r"^(\[[0-9a-fA-F:]+\]|[\w.-]+):(\d+)$")
 
 MAX_IMAGE_ATTEMPTS = 3
+
+# 部署目录所在磁盘剩余空间低于该值 (MB) 时提示用户确认
+MIN_FREE_MB_WARN = 2048
+
+# Prometheus 指标保留上限 (时间与容量先到为准), 防止监控数据写满磁盘
+PROMETHEUS_RETENTION_TIME = "15d"
+PROMETHEUS_RETENTION_SIZE = "10GB"
 
 
 class DeployFailed(RuntimeError):
@@ -39,6 +48,21 @@ class DeployCancelled(RuntimeError):
     """用户取消."""
 
 
+def normalize_target(raw: str) -> Optional[str]:
+    """归一化单个 vLLM 服务地址为 host:port; 非法返回 None.
+
+    接受三种写法 (指标固定从 /metrics 采集, 路径无意义会被去掉):
+    - ip:port           (推荐, 例 10.0.1.9:8000)
+    - http://ip:port    (scheme 会被去掉)
+    - http://ip:port/v1 (路径会被去掉; /v1 是 OpenAI API 路径, 并非指标路径)
+    """
+    text = (raw or "").strip()
+    cleaned = re.sub(r"^https?://", "", text).split("/")[0].strip()
+    if TARGET_RE.match(cleaned):
+        return cleaned
+    return None
+
+
 def parse_targets(text: str) -> List[str]:
     """解析多行 vLLM 目标 (host:port), 非法行抛 ValueError."""
     targets: List[str] = []
@@ -46,13 +70,32 @@ def parse_targets(text: str) -> List[str]:
         line = raw.strip()
         if not line:
             continue
-        cleaned = re.sub(r"^https?://", "", line).split("/")[0].strip()
-        if not TARGET_RE.match(cleaned):
+        cleaned = normalize_target(line)
+        if cleaned is None:
             raise ValueError(
-                "vLLM 地址格式不正确: %r (应为 host:port, 例如 10.0.0.5:8000 或 [::1]:8000)" % raw
+                "vLLM 地址格式不正确: %r "
+                "(推荐 ip:port, 例如 10.0.0.5:8000; 也兼容 http://ip:port 或 "
+                "http://ip:port/v1, 会自动归一化)" % raw
             )
         targets.append(cleaned)
     return targets
+
+
+def resolve_deploy_dir(deploy_dir: str, home: str) -> str:
+    """把用户填写的部署目录解析为绝对路径 (~ 与相对路径基于 home)."""
+    deploy_dir = (deploy_dir or "").strip()
+    if deploy_dir.startswith("~"):
+        deploy_dir = home + deploy_dir[1:]
+    elif not deploy_dir.startswith("/"):
+        deploy_dir = home + "/" + deploy_dir
+    return deploy_dir.rstrip("/") or "/"
+
+
+def format_free_mb(free_mb: int) -> str:
+    """磁盘剩余空间展示文本 (入参单位 MB)."""
+    if free_mb >= 1024:
+        return "%.1fGB" % (free_mb / 1024.0)
+    return "%dMB" % free_mb
 
 
 # ---------------------------------------------------------------- 数据结构
@@ -71,6 +114,7 @@ class DeployConfig:
     vllm_targets: List[str] = field(default_factory=list)
     deploy_dir: str = "~/ucm-observability"
     custom_dashboards: List[str] = field(default_factory=list)
+    offline_mode: bool = False
     offline_tars: Dict[str, str] = field(default_factory=dict)
     health_timeout: float = 90.0
 
@@ -155,6 +199,7 @@ class DeployPipeline:
         self._images: Dict[str, str] = {}
         self._remote_dir = ""
         self._staging = ""
+        self._remote_arch: Optional[str] = None
 
     # ------------------------------------------------------------ 入口
 
@@ -277,9 +322,12 @@ class DeployPipeline:
         self._progress(step, "检查 docker 与 docker compose ...")
         self.docker.check_docker()
         self.docker.ensure_compose()
+        self._progress(step, "检查执行机 CPU 架构 ...")
+        self._remote_arch = self.docker.remote_arch()
         home = self.docker.home_dir()
-        self._remote_dir = self._resolve_deploy_dir(home)
+        self._remote_dir = resolve_deploy_dir(self.config.deploy_dir, home)
         self.log("部署目录: %s" % self._remote_dir)
+        free_mb = self._check_disk(step)
         ports = (self.config.prometheus_port, self.config.grafana_port)
         conflicts = self.docker.port_conflicts(ports)
         if conflicts:
@@ -299,15 +347,32 @@ class DeployPipeline:
         else:
             self._progress(step, "端口检查通过: %s 空闲"
                            % ", ".join(str(p) for p in ports))
-        return "环境就绪 (部署目录 %s)" % self._remote_dir
+        suffix = "" if free_mb is None else ", 磁盘剩余 %s" % format_free_mb(free_mb)
+        return "环境就绪 (部署目录 %s%s)" % (self._remote_dir, suffix)
 
-    def _resolve_deploy_dir(self, home: str) -> str:
-        deploy_dir = self.config.deploy_dir.strip()
-        if deploy_dir.startswith("~"):
-            deploy_dir = home + deploy_dir[1:]
-        elif not deploy_dir.startswith("/"):
-            deploy_dir = home + "/" + deploy_dir
-        return deploy_dir.rstrip("/") or "/"
+    def _check_disk(self, step: StepInfo) -> Optional[int]:
+        """部署目录所在磁盘剩余空间检查, 不足时提示确认; 返回剩余 MB (未知返回 None)."""
+        free_mb = self.docker.disk_free_mb(self._remote_dir)
+        if free_mb < 0:
+            self.log("无法获取磁盘剩余空间 (df), 跳过空间检查", "warn")
+            return None
+        self.log("部署目录所在磁盘剩余 %s" % format_free_mb(free_mb))
+        if free_mb < MIN_FREE_MB_WARN:
+            ok = self.interaction.confirm(
+                "磁盘空间不足",
+                "部署目录 %s 所在磁盘仅剩 %s.\n"
+                "监控数据将写入该目录 (Prometheus 指标保留上限 %s 或 %s, "
+                "Grafana 数据占用很小).\n是否仍要继续部署?"
+                % (self._remote_dir, format_free_mb(free_mb),
+                   PROMETHEUS_RETENTION_TIME, PROMETHEUS_RETENTION_SIZE),
+            )
+            if not ok:
+                raise DeployFailed(
+                    "磁盘空间不足: 剩余 %s, 建议更换部署目录或清理磁盘"
+                    % format_free_mb(free_mb)
+                )
+            self.log("用户选择继续 (磁盘剩余 %s)" % format_free_mb(free_mb), "warn")
+        return free_mb
 
     def _step_images(self, step: StepInfo) -> str:
         summary = []
@@ -324,12 +389,26 @@ class DeployPipeline:
             return image
 
         preselected = self.config.offline_tars.get(svc)
-        if preselected:
-            if os.path.isfile(preselected):
-                self.log("[%s] 使用预选离线镜像包: %s" % (svc, preselected))
+        if preselected and not os.path.isfile(preselected):
+            self.log("[%s] 预选镜像包已不存在, 忽略: %s" % (svc, preselected), "warn")
+            preselected = None
+
+        # 离线模式: 只用本地镜像包, 绝不 docker pull
+        if self.config.offline_mode:
+            if preselected:
+                self.log("[%s] 离线模式: 使用本地镜像包 %s" % (svc, preselected))
                 self._images[svc] = self._load_tar(step, svc, preselected, image)
                 return self._images[svc]
-            self.log("[%s] 预选镜像包已不存在, 忽略: %s" % (svc, preselected), "warn")
+            raise DeployFailed(
+                "离线模式下无法获取服务 [%s] 的镜像 %s: 执行机上不存在该镜像, "
+                "且未选择本地镜像包. 请选择 Prometheus/Grafana 镜像包后重试, "
+                "或切换为联网模式自动拉取" % (svc, image)
+            )
+
+        if preselected:
+            self.log("[%s] 使用预选离线镜像包: %s" % (svc, preselected))
+            self._images[svc] = self._load_tar(step, svc, preselected, image)
+            return self._images[svc]
 
         self._progress(step, "[%s] 镜像 %s 不存在, 自动 docker pull ..." % (svc, image))
         result = self._pull(step, image)
@@ -358,13 +437,68 @@ class DeployPipeline:
             "镜像准备失败: %s (已尝试 %d 次仍无法获取)" % (image, MAX_IMAGE_ATTEMPTS)
         )
 
+    # docker pull 输出中的重复性进度行 (可带 layer ID 前缀 "abc123: ");
+    # 仅节流进主日志, 步骤详情仍逐行刷新
+    _PULL_NOISY_LINE = re.compile(
+        r"^(?:[0-9a-f]{12}: )?(Downloading|Extracting|Verifying|Pulling fs|Waiting)\b"
+    )
+    PULL_LOG_THROTTLE_S = 5.0
+
     def _pull(self, step: StepInfo, image: str):
-        dedupe = LineDeduper(
-            lambda line: self._progress(step, line)
-        )
-        return self.docker.pull_image(image, on_line=dedupe)
+        state = {"last_noisy_log": 0.0}
+
+        def _on_line(line: str):
+            self._check_cancel()  # 有输出时也响应取消 (拉取中可随时中止)
+            line = (line or "").rstrip()
+            if not line:
+                return
+            self._progress(step, "[%s] %s" % (image, line))
+            now = time.monotonic()
+            if self._PULL_NOISY_LINE.match(line.strip()):
+                # 进度行最多每 5 秒进一次主日志
+                if now - state["last_noisy_log"] >= self.PULL_LOG_THROTTLE_S:
+                    state["last_noisy_log"] = now
+                    self.log("docker pull %s: %s" % (image, line.strip()))
+            else:
+                # 里程碑行 (Pulling from / Digest / Status / 错误) 全部进主日志
+                self.log("docker pull %s: %s" % (image, line.strip()))
+
+        def _on_idle(elapsed: float):
+            self._check_cancel()  # 静默期同样响应取消
+            message = ("docker pull %s 无新输出 %.0fs (下载较慢或网络不可达), "
+                       "可点 \"取消\" 中止 ..." % (image, elapsed))
+            self.log(message, "warn")
+            self._progress(step, "[%s] %s" % (image, message))
+
+        return self.docker.pull_image(image, on_line=_on_line, on_idle=_on_idle)
 
     def _load_tar(self, step: StepInfo, svc: str, local_tar: str, image: str) -> str:
+        self._check_cancel()
+
+        # 上传前预检: 无效的包立即失败 (避免上传 1GB 后才发现), 并做架构比对
+        try:
+            info = peek_tar(local_tar)
+        except DockerError as exc:
+            raise DeployFailed(str(exc))
+        if info.repo_tag:
+            self.log("[%s] 镜像包内镜像: %s (架构: %s)"
+                 % (svc, info.repo_tag, info.architecture or "未知"))
+        if info.architecture and self._remote_arch \
+                and info.architecture != self._remote_arch:
+            ok = self.interaction.confirm(
+                "镜像架构不匹配",
+                "服务 [%s] 的镜像包架构为 %s, 而执行机 CPU 架构为 %s.\n"
+                "架构不匹配的镜像通常无法运行 (或健康检查失败).\n"
+                "是否仍要导入该镜像包?" % (svc, info.architecture, self._remote_arch),
+            )
+            if not ok:
+                raise DeployFailed(
+                    "镜像包架构不匹配: 包为 %s, 执行机为 %s; 请下载 %s 架构的镜像包"
+                    % (info.architecture, self._remote_arch, self._remote_arch)
+                )
+            self.log("[%s] 用户选择继续导入架构不匹配的镜像包 (%s -> %s)"
+                     % (svc, info.architecture, self._remote_arch), "warn")
+
         images_dir = self._remote_dir + "/images"
         total_size = os.path.getsize(local_tar)
 
@@ -430,6 +564,14 @@ class DeployPipeline:
             "prometheus": "%d:9090" % int(self.config.prometheus_port),
             "grafana": "%d:3000" % int(self.config.grafana_port),
         }
+        # 显式给出启动参数并限制指标保留, 防止监控数据无限增长写满磁盘
+        prometheus_command = [
+            "--config.file=/etc/prometheus/prometheus.yml",
+            "--storage.tsdb.path=/prometheus",
+            "--storage.tsdb.retention.time=%s" % PROMETHEUS_RETENTION_TIME,
+            "--storage.tsdb.retention.size=%s" % PROMETHEUS_RETENTION_SIZE,
+            "--web.enable-lifecycle",
+        ]
         for svc, image in self._images.items():
             service = services.get(svc)
             if service is None:
@@ -438,6 +580,8 @@ class DeployPipeline:
                 service["image"] = image
             service["ports"] = [ports[svc]]
             service["restart"] = "unless-stopped"
+            if svc == "prometheus":
+                service["command"] = list(prometheus_command)
             volumes = service.setdefault("volumes", [])
             if persistence[svc] not in volumes:
                 volumes.append(persistence[svc])

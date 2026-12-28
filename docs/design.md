@@ -72,12 +72,13 @@
 |------|------|------|--------|
 | 入口 | `deploy_client.pyw` | 启动 GUI | 保持 main 分支入口路径不变 → workflow 无需修改即可构建 |
 | 资源 | `ucmobs/resources.py` | 资源定位(源码/冻结两种模式);解析 compose 默认值(镜像、端口) | `sys._MEIPASS` / 相对仓库目录 |
-| 远程执行 | `ucmobs/core/remote.py` | `RemoteHost`: SSH 连接、命令执行(阻塞/流式)、SFTP 上传(文件/目录,带进度回调) | 构造器注入 `client_factory` 便于测试;流式输出供 pull/load 实时日志 |
+| 远程执行 | `ucmobs/core/remote.py` | `RemoteHost`: SSH 连接、命令执行(阻塞/流式)、SFTP 上传(文件/目录,带进度回调)、远端目录列表/创建 | 构造器注入 `client_factory` 便于测试;流式输出供 pull/load 实时日志 |
 | Docker 操作 | `ucmobs/core/docker.py` | `DockerOps`: docker/compose 检测、镜像存在性/ID、pull、tar 上传+load、compose up/ps/down/logs、端口占用、Grafana 健康轮询 | 只依赖 `run`/`run_stream`/`upload_file` 抽象,DT 用 FakeRemote |
 | 面板 | `ucmobs/core/dashboards.py` | 面板 JSON 校验/归一化(解包 export 包装)/收集(内置+自定义)/写出、文件名去重 | 选择时即时校验 + 部署时防御性再校验 |
 | 部署流水线 | `ucmobs/core/deploy.py` | `DeployPipeline`: 8 步编排、步骤事件、交互钩子、取消、结果对象;配置暂存目录生成 | 纯编排,不含 SSH 细节 |
 | 步骤面板 | `ucmobs/ui/steps.py` | `StepPanel` ttk 组件: 步骤行(序号/标题/状态图标/详情) + 总进度条 | 独立组件便于复用与冒烟测试 |
 | 主窗口 | `ucmobs/ui/app.py` | 连接区/配置区/步骤面板/日志区/操作按钮;线程安全的日志与交互;连接信息持久化 | 部署在工作线程执行,`after()` 编组 UI 更新 |
+| 远端目录浏览 | `ucmobs/ui/browse.py` | `RemoteDirBrowser` 对话框: 子目录列表/双击进入/路径跳转/上级/新建文件夹, 供部署目录选择 | 只依赖 `remote.list_dir`/`make_dir`; 确定回调回填绝对路径 |
 
 ## 4. 核心接口定义
 
@@ -95,12 +96,19 @@ class RemoteHost:
     def is_connected(self) -> bool
     def close(self)
     def run(self, command, timeout=180) -> CommandResult
-    def run_stream(self, command, timeout=600, on_line=None) -> CommandResult
+    def run_stream(self, command, timeout=600, on_line=None,
+                   on_idle=None, idle_interval=10.0) -> CommandResult
         # 合并 stdout+stderr, 逐行回调(实时); 兼容 \r 进度行(docker pull)
+        # on_idle(elapsed): 静默 idle_interval 秒时周期回调 (心跳/取消);
+        # 回调抛出的异常先关闭通道再向上传播 (取消立即生效)
     def upload_file(self, local_path, remote_path, progress=None, timeout=600)
         # progress(transferred, total) — SFTP callback, 内部节流由调用方决定
     def upload_dir(self, local_dir, remote_dir, file_progress=None)
         # 递归上传, 自动 mkdir -p
+    def list_dir(self, path, timeout=30) -> list[str]
+        # ls -1p, 只返回子目录名 (过滤文件); 失败抛 RemoteError (供 UI 目录浏览器展示原因)
+    def make_dir(self, path, timeout=30)
+        # mkdir -p 创建远端目录 (已存在不报错); 失败抛 RemoteError
 ```
 
 ### 4.2 Docker 操作 (`core/docker.py`)
@@ -108,16 +116,26 @@ class RemoteHost:
 ```python
 class DockerError(RuntimeError): ...
 
+# 模块级工具: 镜像包元信息
+def peek_tar(local_tar) -> TarPeekInfo(repo_tag, architecture)
+    # 读 manifest.json + config; 非 tar 包抛 DockerError (上传前拦截);
+    # 无 manifest 的老格式返回 (None, None) 不阻断
+def normalize_arch(arch) -> str|None  # x86_64->amd64, aarch64->arm64 ...
+
 class DockerOps:
     def __init__(self, host, log=None, cancelled=None): ...
     # host 只要求实现 run/run_stream/upload_file (协议由测试替身满足)
     def check_docker(self) -> str                  # 版本串, 失败 raise DockerError
     def ensure_compose(self) -> str                # "docker compose" | "docker-compose"
+    def remote_arch(self) -> str | None            # uname -m 归一化; 失败 None (跳过检查)
     def image_exists(self, image) -> bool
     def image_id(self, image) -> str | None
-    def pull_image(self, image, on_line=None) -> CommandResult   # 退出码 0 为成功
+    def pull_image(self, image, on_line=None, on_idle=None,
+                   idle_interval=5.0) -> CommandResult   # 退出码 0 为成功
+        # 流式输出 + 静默心跳; 远端超时(RemoteError)转为退出码 1 的友好结果(网络不可达提示)
     def load_tar(self, svc, local_tar, image, remote_dir, on_progress=None) -> None
-        # 上传 tar 到 remote_dir/images/ → docker load → image_exists 校验 → 清理
+        # 上传 tar -> docker load (失败时 docker 原始报错直接透传)
+        # -> image_exists 校验 -> 清理; 不做 sha256 一致性校验 (镜像包可能更新)
     def compose_up(self, remote_dir, on_line=None) -> CommandResult
     def compose_ps(self, remote_dir) -> CommandResult
     def compose_down(self, remote_dir) -> CommandResult
@@ -152,6 +170,7 @@ class DeployConfig:
     vllm_targets: list = field(default_factory=list)   # host:port
     deploy_dir: str = "~/ucm-observability"
     custom_dashboards: list = field(default_factory=list)  # 本地路径
+    offline_mode: bool = False                          # True=离线导入镜像包(不 pull)
     offline_tars: dict = field(default_factory=dict)   # {"prometheus"/"grafana": tar 路径}
 
 @dataclass
@@ -189,14 +208,21 @@ class DeployPipeline:
 ```
 镜像已存在于服务器?
 ├─ 是 ──► 跳过 (日志: 镜像已存在)
-└─ 否 ──► 界面是否预选本地镜像包 (offline_tars[svc])?
-          ├─ 是 ──► 上传 tar (进度) → docker load → 校验镜像出现 → 完成
-          └─ 否 ──► 自动 docker pull (流式日志)
-                    ├─ 成功 ──► 完成
-                    └─ 失败 ──► 交互钩子 choose_image_source:
-                                ├─ "pull": 重试 pull
-                                ├─ "tar":  pick_tar_file → 上传+load 流程
-                                └─ "abort": 终止部署
+└─ 否 ──► offline_mode (离线模式)?
+          ├─ 是 ──► offline_tars[svc] 已选?
+          │         ├─ 是 ──► peek_tar 预检 (无效包立即失败, 不上传)
+          │         │        → 架构比对 (包 vs 执行机 uname -m, 不符弹窗确认)
+          │         │        → 上传 tar (进度) → docker load
+          │         │        → 校验镜像出现 → 完成 (绝不 pull)
+          │         └─ 否 ──► 失败: 提示选择镜像包或切换联网模式
+          └─ 否 ──► 界面是否预选本地镜像包 (offline_tars[svc], 兼容旧配置)?
+                    ├─ 是 ──► 上传 tar (进度) → docker load → 校验镜像出现 → 完成
+                    └─ 否 ──► 自动 docker pull (流式日志)
+                              ├─ 成功 ──► 完成
+                              └─ 失败 ──► 交互钩子 choose_image_source:
+                                          ├─ "pull": 重试 pull
+                                          ├─ "tar":  pick_tar_file → 上传+load 流程
+                                          └─ "abort": 终止部署
 ```
 
 ## 5. 部署步骤流设计 (8 步)
@@ -204,9 +230,9 @@ class DeployPipeline:
 | # | key | 标题 | 主要动作 | 用户可见输出示例 |
 |---|-----|------|----------|------------------|
 | 1 | connect | 连接执行机 | SSH 连接 + 系统信息 | `正在连接 root@10.0.0.5:22 ...`、`SSH 连接成功` |
-| 2 | env | 检查环境 | docker 版本、compose 检测、端口占用检测(冲突需确认) | `docker 27.0.3 已安装`、`端口 9090/3000 空闲` |
-| 3 | images | 准备镜像 | 逐服务: 已存在跳过 / 预选包导入 / 自动 pull / 失败交互 | `prom/prometheus:latest 不存在,开始 docker pull...`、`上传镜像包 45% (120MB/266MB)` |
-| 4 | config | 生成配置 | 本地暂存: 按目标生成 prometheus.yml、改写 compose(镜像/端口/持久化/自启)、收集面板(内置+自定义) | `生成 prometheus.yml: 2 个采集目标`、`面板 7 个: 内置 5 + 自定义 2` |
+| 2 | env | 检查环境 | docker 版本、compose 检测、CPU 架构(uname -m, 供镜像包比对)、部署目录解析、磁盘剩余空间检查(不足 2GB 需确认)、端口占用检测(冲突需确认) | `docker 27.0.3 已安装`、`执行机 CPU 架构: amd64`、`部署目录所在磁盘剩余 78.1GB`、`端口 9090/3000 空闲` |
+| 3 | images | 准备镜像 | 逐服务: 已存在跳过; 离线模式用所选包导入(缺包报错, 不 pull); 联网模式预选包兼容导入 / 自动 pull / 失败交互。pull 可见性: 里程碑行进主日志、噪音进度行 5s 节流、静默 5s 心跳提示、行级+静默期取消 | `离线模式: 使用本地镜像包 ...`、`prom/prometheus:latest 不存在,开始 docker pull...`、`docker pull 无新输出 15s (下载较慢或网络不可达), 可点 "取消" 中止 ...`、`上传镜像包 45% (120MB/266MB)` |
+| 4 | config | 生成配置 | 本地暂存: 按目标生成 prometheus.yml、改写 compose(镜像/端口/持久化/自启/指标保留上限)、收集面板(内置+自定义) | `生成 prometheus.yml: 2 个采集目标`、`面板 7 个: 内置 5 + 自定义 2` |
 | 5 | upload | 上传文件 | SFTP 上传暂存目录(逐文件进度) | `上传 docker-compose.yaml 完成`、`上传 dashboards/grafana_vllm.json` |
 | 6 | start | 启动服务 | `docker compose up -d`(流式输出) | compose 输出逐行入日志 |
 | 7 | health | 健康检查 | compose ps 校验 + Grafana `/api/health` 轮询(最长 90s) | `等待 Grafana 就绪 (3/30)...`、`Grafana 已就绪` |
@@ -217,14 +243,18 @@ class DeployPipeline:
 ### 配置生成细节
 
 - `prometheus.yml`: 保留 `global`,重建 `scrape_configs`,每个 vLLM 地址一个 job (`vllm`, `vllm-2`, ...);
-- `docker-compose.yaml`: 服务镜像替换为用户填写值,端口映射 `"{host}:{container}"`,追加数据持久化卷 `${PWD}/prom-data:/prometheus`、`${PWD}/grafana-data:/var/lib/grafana` 与 `restart: unless-stopped`(服务器重启后自动恢复,历史数据不丢);
+- `docker-compose.yaml`: 服务镜像替换为用户填写值,端口映射 `"{host}:{container}"`,追加数据持久化卷 `${PWD}/prom-data:/prometheus`、`${PWD}/grafana-data:/var/lib/grafana` 与 `restart: unless-stopped`(服务器重启后自动恢复,历史数据不丢);prometheus 服务显式设置启动参数并限制指标保留(`--storage.tsdb.retention.time=15d` + `--storage.tsdb.retention.size=10GB`,先到为准),防止监控数据无限增长写满磁盘;
+- 部署目录由用户配置(`resolve_deploy_dir` 解析 `~`/相对/绝对路径),env 步骤经 `df -Pm` 检查其所在磁盘剩余空间,低于 2GB(MIN_FREE_MB_WARN)时交互确认;
 - `grafana-datasource.yml`、`grafana-dashboard-provider.yml` 原样上传(provider 面板目录 `/var/lib/grafana/dashboards` 会加载目录下全部 JSON,即自动导入通道);
 - 面板: 内置 5 个 + 用户自定义,统一写入 `dashboards/`,重名自动加序号后缀。
 
 ## 6. UI 设计 (`ui/app.py`)
 
+- **整体布局**: 两列 — 左列 (SSH 连接区 + 部署配置区) 放入 Canvas + 垂直滚动条的滚动容器, 小屏幕下内容放不下时鼠标滚轮滑动 (指针在左列区域内才接管滚轮, 不干扰日志区); 右列为步骤面板 + 日志区; 操作按钮横跨底部; 初始窗口 1080x680, 最小 900x620;
+
 - **SSH 连接区**: 主机/端口/用户名/密码(显示密码切换) + `连接测试`/`断开` + 连接状态;连接成功后保存主机/端口/用户名(密码不保存)到用户目录 JSON,下次自动回填;
-- **部署配置区**: 镜像名(从 compose 默认回填)+ 端口、部署目录、离线镜像包预选(两个文件选择,可选)、vLLM 目标多行文本(逐行校验)、自定义面板列表(添加/移除,添加时即时校验并列出标题);
+- **部署配置区**: 镜像获取方式单选(联网: 自动 docker pull / 离线: 导入本地镜像包, `_apply_image_mode` 互斥切换 — 联网显示镜像名输入, 离线显示镜像包选择与可点击下载链接 IMAGE_DOWNLOAD_URLS;端口常显)、部署目录(用户自配置,附用途说明提示;连接后显示实际绝对路径与磁盘剩余空间,输入框失焦时后台刷新;旁挂 **浏览…** 按钮打开 `RemoteDirBrowser` 远端目录浏览器,未连接时先用当前凭据连接,选择/新建目录后回填并刷新磁盘信息)、vLLM 目标输入行(一个服务一个输入框,"+ 添加服务"/"✕" 增删,失焦即时校验并标红;格式提示: 推荐 ip:port,兼容 http://ip:port 与 http://ip:port/v1,统一经 normalize_target 归一化)、自定义面板列表(添加/移除,添加时即时校验并列出标题);模式与镜像包路径持久化到 JSON;选包预检 (`_on_pick_tar`): peek_tar 读包内镜像名+架构并显示、无效包弹窗拒绝 (不做 sha256 一致性校验 — 镜像包可能随下载站更新);
+- **远端目录浏览器 (`ui/browse.py`)**: Toplevel 模态对话框 — 子目录列表(双击/回车进入, `return "break"` 阻止事件冒泡)、路径栏跳转(`~`/相对路径基于 home 解析并 normpath, 失败提示并还原)、上级、新建文件夹(`mkdir -p`, 拒绝含 `/`、`.`/`..`、`-` 开头的名字); 初始目录不存在时逐级回退到可列出的祖先; 确定回调返回绝对路径, 取消不改状态;
 - **步骤面板**: 8 行步骤,状态图标 `○ 待执行 / ● 进行中 / ✓ 完成 / ✗ 失败 / − 跳过`,当前步骤行显示实时详情文本;底部总进度条;
 - **操作区**: `开始部署`、`卸载…`、`打开 Grafana 面板`(部署成功后启用,`webbrowser.open`)、`清空日志`、`导出日志`;成功后同时自动打开浏览器并记录日志;
 - **日志区**: 彩色级别标签(`[信息]/[成功]/[警告]/[错误]`),步骤头行 `==== 步骤 3/8: 准备镜像 ====`;
@@ -261,5 +291,5 @@ DT 运行: `python -m pytest tests/ -v`(根目录)。CI: `ci/run-tests.yml` 在 
 - **PyInstaller 资源路径**: 入口与包同目录,PyInstaller 依赖分析自动收录 `ucmobs`;资源仍走 `--add-data`(workflow 不变);
 - **`${PWD}` 卷挂载**: 依赖 `cd <dir> && docker compose up` 时 shell 导出 PWD,与 main 分支行为一致;
 - **Grafana 就绪时长**: 首次启动数秒~数十秒,健康检查 90s 超时 + 明确倒计时日志;
-- **大镜像包上传**: SFTP 无断点续传,坏包通过 `docker load` 失败暴露并给出明确错误;上传期间可取消(线程级协作式);
+- **大镜像包上传**: SFTP 无断点续传,坏包通过 `docker load` 失败暴露 (docker 原始报错直接透传, 不做 sha256 一致性校验);上传期间可取消(线程级协作式);
 - **密码安全**: 仅内存持有,不落盘;日志不输出密码。

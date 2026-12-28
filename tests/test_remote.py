@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from ucmobs.core.remote import (NotConnectedError, RemoteHost)
+from ucmobs.core.remote import (NotConnectedError, RemoteError, RemoteHost)
 
 from fakes import FakeExec, FakeSSHClient, FakeSFTP, RecordingFactory
 
@@ -138,6 +138,71 @@ def test_run_stream_emits_final_partial_line():
     assert lines == ["no-newline-at-end"]
 
 
+def test_run_stream_idle_callback_fires_while_silent():
+    """命令长时间无输出时周期回调 on_idle (elapsed 为静默秒数)."""
+    from fakes import HangingChannel, HangingExec
+    channel = HangingChannel(code=0)
+    client = FakeSSHClient(handlers={"sleep": HangingExec(channel)})
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+    calls = []
+
+    def on_idle(elapsed):
+        calls.append(elapsed)
+        if len(calls) >= 3:
+            channel.release = True  # 第 3 次心跳后命令结束
+
+    result = host.run_stream("sleep 100", timeout=5, on_idle=on_idle,
+                             idle_interval=0)
+    assert result.code == 0
+    assert len(calls) == 3
+    assert all(e >= 0 for e in calls)
+
+
+def test_run_stream_on_idle_exception_closes_channel_and_propagates():
+    """on_idle 抛异常 (如取消) 时: 关闭通道, 异常向上传播."""
+    from fakes import HangingChannel, HangingExec
+    channel = HangingChannel(code=0)
+    client = FakeSSHClient(handlers={"sleep": HangingExec(channel)})
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+
+    def on_idle(_elapsed):
+        channel.release = True
+        raise RuntimeError("cancelled-by-user")
+
+    with pytest.raises(RuntimeError, match="cancelled-by-user"):
+        host.run_stream("sleep 100", timeout=5, on_idle=on_idle,
+                        idle_interval=0)
+    assert channel.closed is True
+
+
+def test_run_stream_no_idle_callback_when_output_flows():
+    """输出到达即重置静默计时: 短暂间隔 (小于 idle_interval) 不触发心跳."""
+    from fakes import HangingChannel, HangingExec
+    channel = HangingChannel(code=0)
+    channel._out = b"progress\n"
+    client = FakeSSHClient(handlers={"loop": HangingExec(channel)})
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+    calls = []
+    lines = []
+
+    orig_ready = channel.recv_ready
+
+    def _ready():
+        if orig_ready():
+            return True
+        channel.release = True  # 输出耗尽即结束命令
+        return False
+
+    channel.recv_ready = _ready
+    host.run_stream("loop", timeout=5, on_line=lines.append,
+                    on_idle=calls.append, idle_interval=1.0)
+    assert lines == ["progress"]
+    assert calls == []
+
+
 # ------------------------------------------------------------------ 上传
 
 
@@ -168,6 +233,75 @@ def test_upload_file_without_progress_still_puts(tmp_path):
     host.connect("h", 22, "u", "p")
     host.upload_file(str(local), "/opt/a.yml")
     assert sftp.files["/opt/a.yml"] == b"x: 1"
+
+
+# ------------------------------------------------------------ 目录浏览 (list_dir / make_dir)
+
+
+def test_list_dir_returns_only_subdirectories():
+    client = FakeSSHClient(handlers={
+        "ls -1p": FakeExec(out="bin/\ndata/\nREADME.md\nsoft\n.tmp/\n", code=0)
+    })
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+    # 只有带 / 后缀的行是目录; "soft" (无后缀, 文件或符号链接) 与普通文件被过滤
+    assert host.list_dir("/data") == ["bin", "data", ".tmp"]
+    assert client.commands[0].startswith("ls -1p ")
+
+
+def test_list_dir_empty_directory_returns_empty_list():
+    client = FakeSSHClient(handlers={"ls -1p": FakeExec(out="", code=0)})
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+    assert host.list_dir("/data") == []
+
+
+def test_list_dir_failure_raises_with_detail():
+    client = FakeSSHClient(handlers={
+        "ls -1p": FakeExec(err="ls: cannot access '/nope': No such file or directory\n",
+                           code=2)
+    })
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+    with pytest.raises(RemoteError, match="无法读取目录 /nope"):
+        host.list_dir("/nope")
+
+
+def test_list_dir_permission_denied_message_contains_reason():
+    client = FakeSSHClient(handlers={
+        "ls -1p": FakeExec(err="ls: cannot open directory '/root/x': Permission denied\n",
+                           code=2)
+    })
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+    with pytest.raises(RemoteError, match="Permission denied"):
+        host.list_dir("/root/x")
+
+
+def test_make_dir_runs_mkdir_p():
+    client = FakeSSHClient(handlers={"mkdir": FakeExec(code=0)})
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+    host.make_dir("/data/ucm-observability")
+    assert client.commands == ["mkdir -p /data/ucm-observability"]
+
+
+def test_make_dir_failure_raises():
+    client = FakeSSHClient(handlers={
+        "mkdir": FakeExec(err="mkdir: cannot create directory '/proc/x': "
+                              "Permission denied\n", code=1)
+    })
+    host, _ = make_host(client)
+    host.connect("h", 22, "u", "p")
+    with pytest.raises(RemoteError, match="无法创建目录 /proc/x.*Permission denied"):
+        host.make_dir("/proc/x")
+
+
+def test_make_dir_rejects_empty_path():
+    host, _ = make_host(FakeSSHClient())
+    host.connect("h", 22, "u", "p")
+    with pytest.raises(RemoteError, match="不能为空"):
+        host.make_dir("   ")
 
 
 def test_upload_dir_walks_sorted_and_reports_each_file(tmp_path):

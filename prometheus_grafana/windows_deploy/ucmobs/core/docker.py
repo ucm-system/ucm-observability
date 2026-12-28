@@ -9,17 +9,90 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
+import tarfile
 import time
-from typing import Callable, Iterable, List, Optional, Set
+from typing import Callable, Iterable, List, NamedTuple, Optional, Set
 
-from .remote import CommandResult
+from .remote import CommandResult, RemoteError
 
 
 class DockerError(RuntimeError):
     """Docker 操作失败."""
+
+
+class TarPeekInfo(NamedTuple):
+    """docker save 镜像包的元信息 (peek_tar 返回)."""
+
+    repo_tag: Optional[str]   # 包内镜像名, 如 grafana/grafana:latest
+    architecture: Optional[str]  # 如 amd64 / arm64; 无法读取时为 None
+
+
+def normalize_arch(arch: str) -> Optional[str]:
+    """归一化 CPU 架构写法: x86_64/i686->amd64, aarch64->arm64."""
+    arch = (arch or "").strip().lower()
+    if not arch:
+        return None
+    if arch in ("x86_64", "amd64", "x86-64"):
+        return "amd64"
+    if arch in ("aarch64", "arm64", "arm/v8", "arm64v8"):
+        return "arm64"
+    if arch in ("arm", "arm/v7", "arm32v7"):
+        return "arm"
+    return arch
+
+
+def peek_tar(local_tar: str) -> TarPeekInfo:
+    """读取本地 docker save 镜像包元信息 (镜像名 + 架构).
+
+    - manifest.json 缺失或字段缺失时对应项为 None (老格式/非标准包不阻断导入);
+    - 文件根本不是 tar 包时抛 DockerError (在上传前拦截, 避免白传 1GB).
+    """
+    try:
+        with tarfile.open(local_tar, "r:*") as tar:
+            manifest_fh = None
+            for member in tar.getmembers():
+                if member.name == "manifest.json" or member.name.endswith(
+                        "/manifest.json"):
+                    manifest_fh = tar.extractfile(member)
+                    break
+            repo_tag = None
+            config_name = None
+            if manifest_fh is not None:
+                try:
+                    manifest = json.loads(manifest_fh.read().decode("utf-8"))
+                    entry = manifest[0] if isinstance(manifest, list) and manifest else {}
+                    tags = entry.get("RepoTags") or []
+                    if tags:
+                        repo_tag = str(tags[0])
+                    config_name = entry.get("Config")
+                except Exception:
+                    repo_tag = None
+            architecture = None
+            if config_name:
+                for member in tar.getmembers():
+                    if member.name == config_name or member.name.endswith("/" + config_name):
+                        config_fh = tar.extractfile(member)
+                        if config_fh is not None:
+                            try:
+                                architecture = json.loads(
+                                    config_fh.read().decode("utf-8")
+                                ).get("architecture")
+                            except Exception:
+                                architecture = None
+                            break
+            return TarPeekInfo(repo_tag=repo_tag,
+                                architecture=normalize_arch(architecture))
+    except DockerError:
+        raise
+    except (tarfile.ReadError, tarfile.CompressionError, OSError) as exc:
+        raise DockerError(
+            "镜像包无法读取 (%s): 不是有效的 docker save 镜像包 (可能不是镜像包, "
+            "或下载不完整). 请核对文件后重新下载/选择" % exc
+        )
 
 
 def _noop_log(message, level="info"):
@@ -113,6 +186,19 @@ class DockerOps:
             "请安装: https://docs.docker.com/compose/install/"
         )
 
+    def remote_arch(self) -> Optional[str]:
+        """执行机 CPU 架构 (uname -m), 归一化为 amd64/arm64/...; 失败返回 None."""
+        try:
+            result = self.host.run("uname -m")
+        except RemoteError as exc:
+            self.log("无法获取执行机 CPU 架构 (%s), 跳过架构检查" % exc, "warn")
+            return None
+        if result.code != 0 or not result.out.strip():
+            return None
+        arch = normalize_arch(result.out.strip().splitlines()[0])
+        self.log("执行机 CPU 架构: %s" % arch, "ok")
+        return arch
+
     # ------------------------------------------------------------ 镜像
 
     def image_exists(self, image: str) -> bool:
@@ -138,12 +224,28 @@ class DockerOps:
         return result.out.strip().splitlines()[0] if result.out.strip() else None
 
     def pull_image(self, image: str,
-                   on_line: Optional[Callable[[str], None]] = None) -> CommandResult:
+                   on_line: Optional[Callable[[str], None]] = None,
+                   on_idle: Optional[Callable[[float], None]] = None,
+                   idle_interval: float = 5.0) -> CommandResult:
+        """docker pull, 流式回调输出行; 静默超过 idle_interval 秒时回调 on_idle.
+
+        超时(远端无响应)转换为退出码 1 的结果而非异常, 便于上层弹窗重试.
+        """
         image = normalize_image(image)
         self.log("开始 docker pull %s ..." % image)
-        result = self.host.run_stream(
-            "docker pull %s" % shlex.quote(image), timeout=1800, on_line=on_line
-        )
+        try:
+            result = self.host.run_stream(
+                "docker pull %s" % shlex.quote(image), timeout=1800,
+                on_line=on_line, on_idle=on_idle, idle_interval=idle_interval,
+            )
+        except RemoteError as exc:
+            self.log("docker pull 中断: %s" % exc, "error")
+            return CommandResult(
+                1,
+                "docker pull 超时中断: 远端长时间无响应, 网络可能不通或 registry "
+                "不可达 (%s)" % exc,
+                "",
+            )
         if result.code == 0:
             self.log("docker pull 完成: %s" % image, "ok")
         else:
@@ -170,15 +272,15 @@ class DockerOps:
         self.log("上传镜像包 %s (%s) 到执行机 ..." % (base, human_size(size)))
         self.host.upload_file(local_tar, remote_tar, progress=on_progress)
         self.log("镜像包上传完成, 执行 docker load ...")
-
         result = self.host.run_stream(
             "docker load -i %s" % shlex.quote(remote_tar), timeout=1800, on_line=on_line
         )
         self.host.run("rm -f %s" % shlex.quote(remote_tar))
 
         if result.code != 0:
+            output = (result.out or "") + (result.err or "")
             raise DockerError(
-                "docker load 失败 (退出码 %d): %s" % (result.code, excerpt(result.out))
+                "docker load 失败 (退出码 %d): %s" % (result.code, excerpt(output))
             )
         names = re.findall(r"Loaded image: (\S+)", result.out)
         ids = re.findall(r"Loaded image ID: (\S+)", result.out)
@@ -260,6 +362,21 @@ class DockerOps:
         if result.code != 0 or not home:
             raise DockerError("无法获取执行机用户主目录 (echo $HOME)")
         return home
+
+    def disk_free_mb(self, path: str) -> int:
+        """查询目标路径所在文件系统剩余空间 (MB); 无法解析时返回 -1."""
+        result = self.host.run("df -Pm %s" % shlex.quote(path or "/"))
+        lines = [line for line in (result.out or "").splitlines()
+                 if line.strip()]
+        if not lines:
+            return -1
+        parts = lines[-1].split()
+        if len(parts) < 4:
+            return -1
+        try:
+            return int(parts[3])
+        except ValueError:
+            return -1
 
     # ------------------------------------------------------------ 端口
 

@@ -136,6 +136,45 @@ def test_pull_image_failure_reports_code():
     assert result.code == 1
 
 
+def test_pull_image_timeout_converts_to_failed_result():
+    """远端长时间无响应 (run_stream 超时) 转为退出码 1 的友好结果, 不抛异常."""
+    from ucmobs.core.remote import CommandResult, RemoteError
+
+    docker, _ = make_docker()
+
+    def _raise_stream(command, timeout=None, on_line=None,
+                      on_idle=None, idle_interval=None):
+        raise RemoteError("命令执行超时 (1800s): docker pull grafana/grafana")
+
+    docker.host.run_stream = _raise_stream
+    result = docker.pull_image("grafana/grafana")
+    assert result.code == 1
+    assert "超时" in result.out
+    assert "网络" in result.out
+
+
+def test_pull_image_passes_idle_callback_to_stream():
+    from ucmobs.core.remote import CommandResult
+
+    docker, _ = make_docker()
+    captured = {}
+
+    def _fake_stream(command, timeout=None, on_line=None,
+                     on_idle=None, idle_interval=None):
+        captured.update(on_line=on_line, on_idle=on_idle,
+                        idle_interval=idle_interval, timeout=timeout)
+        return CommandResult(0, "Status: Downloaded\n", "")
+
+    docker.host.run_stream = _fake_stream
+    on_line = lambda line: None  # noqa: E731
+    on_idle = lambda elapsed: None  # noqa: E731
+    docker.pull_image("prom/prometheus", on_line=on_line, on_idle=on_idle)
+    assert captured["on_line"] is on_line
+    assert captured["on_idle"] is on_idle
+    assert captured["idle_interval"] == 5.0
+    assert captured["timeout"] == 1800
+
+
 # ------------------------------------------------------------ load_tar
 
 
@@ -159,6 +198,8 @@ def test_load_tar_success(tmp_path):
     assert sftp.puts[0][1] == "/home/root/ucm-observability/images/pkg.tar"
     assert "docker load -i" in client.commands[1]
     assert "rm -f" in client.commands[2]
+    # 不再做 sha256 一致性校验 (镜像包可能更新, 无需与历史哈希一致)
+    assert not any("sha256sum" in cmd for cmd in client.commands)
 
 
 def test_load_tar_local_missing(tmp_path):
@@ -216,6 +257,96 @@ def test_load_tar_progress_callback_forwarded(tmp_path):
     docker.load_tar("grafana", tar, "grafana/grafana:latest", "/remote/images",
                     on_progress=lambda done, total: seen.append((done, total)))
     assert seen == [(2048, 2048)]
+
+
+# ------------------------------------------------------------ 镜像包元信息与架构
+
+
+def _docker_save_tar(tmp_path, name="img.tar", tag="prom/prometheus:latest",
+                     arch="amd64", layer_bytes=1024):
+    """构造 docker save 形状的镜像包 (manifest.json + config)."""
+    import io
+    import json
+    import tarfile
+    path = tmp_path / name
+    manifest = json.dumps([{"Config": "cfg.json", "RepoTags": [tag],
+                            "Layers": ["layer/"]}], ensure_ascii=False)
+    config = json.dumps({"architecture": arch, "os": "linux"})
+    with tarfile.open(str(path), "w") as tar:
+        for fname, data in (("manifest.json", manifest), ("cfg.json", config)):
+            info = tarfile.TarInfo(fname)
+            info.size = len(data.encode("utf-8"))
+            tar.addfile(info, io.BytesIO(data.encode("utf-8")))
+        layer = io.BytesIO(b"\0" * layer_bytes)
+        info = tarfile.TarInfo("layer.bin")
+        info.size = layer.getbuffer().nbytes
+        tar.addfile(info, layer)
+    return str(path)
+
+
+def test_peek_tar_reads_repo_tag_and_arch(tmp_path):
+    from ucmobs.core.docker import peek_tar
+    tar = _docker_save_tar(tmp_path, "g.tar",
+                           tag="grafana/grafana:latest", arch="aarch64")
+    info = peek_tar(tar)
+    assert info.repo_tag == "grafana/grafana:latest"
+    assert info.architecture == "arm64"  # uname 写法归一化
+
+
+def test_peek_tar_rejects_non_tar(tmp_path):
+    from ucmobs.core.docker import peek_tar
+    path = tmp_path / "garbage.tar"
+    path.write_bytes(b"this is not a tarball" * 100)
+    with pytest.raises(DockerError, match="无法读取"):
+        peek_tar(str(path))
+
+
+def test_peek_tar_tolerates_tar_without_manifest(tmp_path):
+    """老格式/无 manifest 的 tar 不阻断: 返回 (None, None)."""
+    import io
+    import tarfile
+    from ucmobs.core.docker import peek_tar
+    path = tmp_path / "legacy.tar"
+    with tarfile.open(str(path), "w") as tar:
+        info = tarfile.TarInfo("some-layer")
+        data = b"\0" * 512
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    assert peek_tar(str(path)) == (None, None)
+
+
+def test_normalize_arch_variants():
+    from ucmobs.core.docker import normalize_arch
+    assert normalize_arch("x86_64") == "amd64"
+    assert normalize_arch("AMD64") == "amd64"
+    assert normalize_arch("aarch64") == "arm64"
+    assert normalize_arch("arm64") == "arm64"
+    assert normalize_arch("") is None
+    assert normalize_arch("riscv64") == "riscv64"  # 未知架构原样保留
+
+
+def test_remote_arch_reports_normalized_value():
+    docker, _ = make_docker(handlers={"uname": FakeExec(out="x86_64\n")})
+    assert docker.remote_arch() == "amd64"
+
+
+def test_remote_arch_unavailable_returns_none():
+    docker, _ = make_docker(handlers={"uname": FakeExec(out="", code=127)})
+    assert docker.remote_arch() is None
+
+
+def test_load_tar_diffid_error_passed_through(tmp_path):
+    """真实案例: invalid diffID for layer ... — docker 原始报错直接透传 (不翻译)."""
+    tar = _write_tar(tmp_path)
+    docker, _ = make_docker(execs=[
+        FakeExec(code=0),
+        FakeExec(err='Error response from daemon: invalid diffID for layer 0: '
+                     'expected "sha256:aaa", got "sha256:bbb"', code=1),
+        FakeExec(code=0),
+    ])
+    with pytest.raises(DockerError, match="invalid diffID for layer 0") as excinfo:
+        docker.load_tar("grafana", tar, "grafana/grafana", "/remote/images")
+    assert "docker load 失败" in str(excinfo.value)
 
 
 # ------------------------------------------------------------ compose
@@ -294,6 +425,31 @@ def test_home_dir_failure():
     docker, _ = make_docker(handlers={"echo $HOME": FakeExec(code=1)})
     with pytest.raises(DockerError, match="主目录"):
         docker.home_dir()
+
+
+DF_OUTPUT = (
+    "Filesystem 1M-blocks Used Available Use% Mounted on\n"
+    "/dev/sda1 100000 20000 80000 21% /\n"
+)
+
+
+def test_disk_free_mb_parses_df_output():
+    docker, client = make_docker(handlers={"df -Pm": FakeExec(out=DF_OUTPUT)})
+    assert docker.disk_free_mb("/root/ucm-observability") == 80000
+    assert "df -Pm /root/ucm-observability" in client.commands[0]
+
+
+def test_disk_free_mb_handles_multiline_and_garbage():
+    # 多行输出取最后一行; 无法解析返回 -1
+    docker, _ = make_docker(handlers={
+        "df -Pm": FakeExec(out=DF_OUTPUT + "tmpfs 100 1 99 1% /run\n")})
+    assert docker.disk_free_mb("/") == 99
+
+    docker, _ = make_docker(handlers={"df -Pm": FakeExec(out="weird output\n")})
+    assert docker.disk_free_mb("/data") == -1
+
+    docker, _ = make_docker(handlers={"df -Pm": FakeExec(out="")})
+    assert docker.disk_free_mb("/data") == -1
 
 
 # ------------------------------------------------------------ 端口
