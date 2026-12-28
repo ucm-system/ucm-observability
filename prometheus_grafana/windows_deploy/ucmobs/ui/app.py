@@ -28,7 +28,7 @@ from ..core.deploy import (DeployConfig, DeployEvents, DeployPipeline,
 from ..core.docker import DockerError, DockerOps, peek_tar
 from ..core.remote import RemoteHost
 from ..resources import compose_defaults
-from .browse import RemoteDirBrowser
+from .browse import DeploymentsDialog, HostImagePicker, RemoteDirBrowser
 
 try:
     import paramiko  # noqa: F401
@@ -62,23 +62,28 @@ LOG_TAGS = {
 
 
 class UiEvents(DeployEvents):
-    """把流水线事件投递到 UI (线程安全: 全部经 after)."""
+    """把流水线事件投递到 UI (线程安全: 全部经 post/set_status 的单层 after).
+
+    注意状态栏只能经单层 after 写入: 若这里 post(app.set_status) 双层排队,
+    步骤文案的二级入队会晚于 worker 收尾 set_status("部署成功"/"卸载完成")
+    的一级入队, 把最终状态盖回步骤文案 (FIFO 按入队而非发起时间).
+    """
 
     def __init__(self, app: "DeployApp"):
         self.app = app
 
     def on_step_start(self, step):
         self.app.post(self.app.step_panel.set_step_status, step.key, "running")
-        self.app.post(self.app.set_status,
-                      "第 %d/%d 步: %s" % (step.index, step.total, step.title))
+        self.app.set_status(
+            "第 %d/%d 步: %s" % (step.index, step.total, step.title))
 
     def on_step_end(self, step, status, message):
         self.app.post(self.app.step_panel.set_step_status, step.key, status, message)
         if status == "ok":
-            self.app.post(self.app.set_status,
-                          "第 %d/%d 步完成: %s" % (step.index, step.total, step.title))
+            self.app.set_status(
+                "第 %d/%d 步完成: %s" % (step.index, step.total, step.title))
         elif status == "error":
-            self.app.post(self.app.set_status, "步骤失败: %s" % step.title)
+            self.app.set_status("步骤失败: %s" % step.title)
 
     def on_progress(self, step, message):
         self.app.post(self.app.step_panel.set_step_detail, step.key, message)
@@ -172,10 +177,6 @@ class UiInteraction(Interaction):
 class DeployApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("UCM Observability 部署工具 (Prometheus + Grafana)")
-        self.geometry("980x800")
-        self.minsize(900, 700)
-
         self.remote = RemoteHost()
         self.busy = False
         self.cancel_event = threading.Event()
@@ -186,8 +187,11 @@ class DeployApp(tk.Tk):
         self._load_saved_config()
 
         self.title("UCM Observability 一键部署")
-        self.geometry("1080x680")
-        self.minsize(900, 620)
+        # 左列承载全部配置输入 (镜像包路径/执行机镜像名等), 需要足够宽度:
+        # 980 最小宽度保证左列 >= 560 (低于此路径输入框被挤得过短);
+        # 760 默认高度保证联网模式下配置区 (~630px) 无需滚动即可看全
+        self.geometry("1080x760")
+        self.minsize(980, 620)
 
         self.log("欢迎使用 UCM Observability 部署工具")
         self.log("流程: 连接执行机 -> 检查环境 -> 准备镜像 -> 生成配置 -> 上传 -> 启动 -> 健康检查")
@@ -202,9 +206,11 @@ class DeployApp(tk.Tk):
         # 两列布局: 左列 (SSH + 部署配置, 可滚动), 右列 (部署进度 + 日志)
         main = ttk.Frame(self, padding=10)
         main.pack(fill="both", expand=True)
-        main.columnconfigure(0, weight=5, minsize=430)
-        main.columnconfigure(1, weight=6, minsize=380)
+        # 左列给更大权重与下限: 配置输入行 (模式单选/路径输入) 在 430px 下会横向溢出被裁
+        main.columnconfigure(0, weight=6, minsize=560)
+        main.columnconfigure(1, weight=5, minsize=380)
         main.rowconfigure(0, weight=1)
+        self._main = main
 
         # -- 左列: 滚动容器 (小屏幕下配置区放不下时滚轮滑动)
         left = ttk.Frame(main)
@@ -279,33 +285,46 @@ class DeployApp(tk.Tk):
         self.var_img_graf = tk.StringVar()
         self.var_port_prom = tk.StringVar()
         self.var_port_graf = tk.StringVar()
+        self.var_container_prom = tk.StringVar()
+        self.var_container_graf = tk.StringVar()
         self.var_deploy_dir = tk.StringVar(value="~/ucm-observability")
-        self.var_offline = tk.BooleanVar(value=False)
-        self.offline_tars = {}
+        # 镜像获取方式三选一: online=联网 pull / offline=离线导入镜像包 / host=执行机已有镜像
+        self.var_image_mode = tk.StringVar(value="online")
 
-        # 镜像获取方式: 联网 pull / 离线导入 (显式二选一, 避免混填镜像名与镜像包)
+        # 镜像获取方式 (显式三选一, 避免混填镜像名与镜像包)
         mode_frame = ttk.Frame(cfg)
         mode_frame.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 2))
-        ttk.Label(mode_frame, text="镜像获取方式:").pack(side="left")
-        ttk.Radiobutton(mode_frame, text="联网: 自动 docker pull",
-                        value=False, variable=self.var_offline,
-                        command=self._apply_image_mode).pack(side="left", padx=(6, 0))
-        ttk.Radiobutton(mode_frame, text="离线: 导入本地镜像包",
-                        value=True, variable=self.var_offline,
-                        command=self._apply_image_mode).pack(side="left", padx=(6, 0))
+        self.mode_frame = mode_frame
+        ttk.Label(mode_frame, text="镜像获取方式:").pack(anchor="w")
+        # 三个单选钮独占一行 (标签 + 三钮同行的自然宽度 ~520px, 会超出左列可视宽)
+        radios = ttk.Frame(mode_frame)
+        radios.pack(anchor="w")
+        self.frm_mode_radios = radios
+        for value, text in (
+                ("online", "联网: 自动 docker pull"),
+                ("offline", "离线: 导入本地镜像包"),
+                ("host", "执行机: 使用已有镜像")):
+            ttk.Radiobutton(radios, text=text, value=value,
+                            variable=self.var_image_mode,
+                            command=self._apply_image_mode).pack(
+                                side="left", padx=(6, 0))
 
-        # 镜像名 (联网) 与 离线包选择 (离线) 占同一网格位, 按模式互斥切换; 端口常显
+        # 镜像名 (联网/执行机) 与 镜像包路径 (离线) 占同一网格位, 按模式互斥切换; 端口常显
         self.var_tar_prom = tk.StringVar(value="")
         self.var_tar_graf = tk.StringVar(value="")
+        self.var_tar_hint_prom = tk.StringVar(value="")
+        self.var_tar_hint_graf = tk.StringVar(value="")
         self.frm_img_online = {}
         self.frm_img_offline = {}
+        self.frm_img_host = {}
+        self.ent_tar = {}
         image_rows = [
             (1, "prometheus", "Prometheus 镜像:", self.var_img_prom,
-             self.var_tar_prom, self.var_port_prom),
+             self.var_tar_prom, self.var_tar_hint_prom, self.var_port_prom),
             (2, "grafana", "Grafana 镜像:", self.var_img_graf,
-             self.var_tar_graf, self.var_port_graf),
+             self.var_tar_graf, self.var_tar_hint_graf, self.var_port_graf),
         ]
-        for row, svc, label_text, img_var, tar_var, port_var in image_rows:
+        for row, svc, label_text, img_var, tar_var, tar_hint_var, port_var in image_rows:
             online = ttk.Frame(cfg)
             online.grid(row=row, column=0, columnspan=2, sticky="ew")
             ttk.Label(online, text=label_text).pack(side="left")
@@ -313,42 +332,95 @@ class DeployApp(tk.Tk):
                 side="left", fill="x", expand=True, padx=(6, 0))
             self.frm_img_online[svc] = online
 
+            # 执行机模式与联网模式共用镜像名变量 (同一来源, 不会互相覆盖错乱)
+            # 两行布局: 标签+选择按钮一行, 镜像名输入框独占一整行 (一行放不下)
+            host = ttk.Frame(cfg)
+            host.grid(row=row, column=0, columnspan=2, sticky="ew")
+            head = ttk.Frame(host)
+            head.pack(fill="x")
+            ttk.Label(head, text=label_text).pack(side="left")
+            ttk.Button(head, text="选择执行机镜像…",
+                       command=lambda s=svc: self._on_pick_host_image(s)).pack(
+                           side="left", padx=(8, 0))
+            ttk.Entry(host, textvariable=img_var).pack(
+                fill="x", pady=(2, 0))
+            self.frm_img_host[svc] = host
+
+            # 离线模式两行布局: 路径输入框独占一整行 (完整显示本地包路径),
+            # "浏览…"按钮与摘要 (大小/包内镜像/架构) 放下一行, 不挤压路径输入框
             offline = ttk.Frame(cfg)
             offline.grid(row=row, column=0, columnspan=2, sticky="ew")
-            ttk.Button(offline, text="选择 %s 镜像包…" % svc.capitalize(),
-                       command=lambda s=svc: self._on_pick_tar(s)).pack(side="left")
-            ttk.Label(offline, textvariable=tar_var,
-                      foreground="#666666").pack(side="left", padx=(4, 0))
+            tar_entry = ttk.Entry(offline, textvariable=tar_var)
+            tar_entry.pack(fill="x")
+            tar_entry.bind("<FocusOut>",
+                           lambda _e, s=svc: self._on_tar_entry_changed(s))
+            self.ent_tar[svc] = tar_entry
+            meta_row = ttk.Frame(offline)
+            meta_row.pack(fill="x", pady=(2, 0))
+            ttk.Button(meta_row, text="浏览…",
+                       command=lambda s=svc: self._on_pick_tar(s)).pack(
+                           side="left")
+            hint_label = ttk.Label(meta_row, textvariable=tar_hint_var,
+                                   foreground="#666666", wraplength=280,
+                                   justify="left")
+            hint_label.pack(side="left", padx=(6, 0))
+            if svc == "prometheus":
+                self.lbl_tar_hint_prom = hint_label
+            else:
+                self.lbl_tar_hint_graf = hint_label
             self.frm_img_offline[svc] = offline
 
             ttk.Label(cfg, text="端口:").grid(row=row, column=2, sticky="e")
             ttk.Entry(cfg, textvariable=port_var, width=7).grid(
                 row=row, column=3, sticky="w", padx=6, pady=3)
 
+        # 容器名 (高级选项): 默认沿用模板内置名; 同机部署第二套监控栈时
+        # 必须改容器名 (docker 容器名全主机唯一), 并配不同的端口.
+        # 两行布局: 输入框一行, 提示一行 (同行放不下)
+        container_row = ttk.Frame(cfg)
+        container_row.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+        inputs = ttk.Frame(container_row)
+        inputs.pack(fill="x")
+        ttk.Label(inputs, text="容器名 (高级):").pack(side="left")
+        ttk.Entry(inputs, textvariable=self.var_container_prom,
+                  width=18).pack(side="left", padx=(6, 0))
+        ttk.Entry(inputs, textvariable=self.var_container_graf,
+                  width=18).pack(side="left", padx=(6, 0))
+        self.lbl_container_hint = ttk.Label(
+            container_row,
+            text="默认 prometheus_server / grafana_server; "
+                 "同一台执行机部署第二套时, 改容器名并换端口即可避免冲突",
+            foreground="#666666", wraplength=500, justify="left")
+        self.lbl_container_hint.pack(anchor="w", pady=(2, 0))
+
         # 离线镜像包下载链接 (可直接点击打开; 仅离线模式显示)
+        # 每个链接独占一行: 两个 URL 同一行的自然宽度超过 1200px, 左列放不下
         tar_hint = ttk.Frame(cfg)
-        tar_hint.grid(row=3, column=0, columnspan=4, sticky="w", padx=6)
-        ttk.Label(tar_hint, text="离线镜像包下载地址:", foreground="#666666").pack(
-            side="left")
+        tar_hint.grid(row=4, column=0, columnspan=4, sticky="w", padx=6)
+        ttk.Label(tar_hint, text="离线镜像包下载地址 (点击打开):",
+                  foreground="#666666").pack(anchor="w")
         self.tar_hint_links = []
         for name, url in (("Prometheus", IMAGE_DOWNLOAD_URLS["prometheus"]),
                           ("Grafana", IMAGE_DOWNLOAD_URLS["grafana"])):
-            link = ttk.Label(tar_hint, text=url, foreground="#0a6cc9",
-                             cursor="hand2")
-            link.pack(side="left", padx=(8, 0))
+            line = ttk.Frame(tar_hint)
+            line.pack(anchor="w", fill="x")
+            ttk.Label(line, text="%s:" % name,
+                      foreground="#666666").pack(side="left")
+            # URL ~75 字符 (~540px): 超出左列可视宽时折行而不是被裁掉
+            link = ttk.Label(line, text=url, foreground="#0a6cc9",
+                             cursor="hand2", wraplength=430, justify="left")
+            link.pack(side="left", padx=(6, 0))
             link.bind("<Button-1>",
                       lambda _e, u=url: webbrowser.open(u))
             self.tar_hint_links.append(link)
-            ttk.Label(tar_hint, text="(%s)" % name, foreground="#666666").pack(
-                side="left", padx=(2, 0))
         self.tar_hint_frame = tar_hint
         # 默认联网模式: 收起离线区
         self._apply_image_mode()
 
         # 部署目录 (可手输, 也可浏览远端目录选择)
-        ttk.Label(cfg, text="部署目录:").grid(row=4, column=0, sticky="w")
+        ttk.Label(cfg, text="部署目录:").grid(row=5, column=0, sticky="w")
         dir_row = ttk.Frame(cfg)
-        dir_row.grid(row=4, column=1, sticky="ew", padx=6, pady=3)
+        dir_row.grid(row=5, column=1, sticky="ew", padx=6, pady=3)
         dir_row.columnconfigure(0, weight=1)
         self.ent_deploy_dir = ttk.Entry(dir_row, textvariable=self.var_deploy_dir)
         self.ent_deploy_dir.grid(row=0, column=0, sticky="ew")
@@ -363,40 +435,41 @@ class DeployApp(tk.Tk):
                  "(prom-data, grafana-data); 离线镜像包导入后自动删除. "
                  "可手输或点 \"浏览…\" 在执行机上选择/新建目录; 支持 ~ 与绝对路径, "
                  "建议放数据盘并预留 2GB 以上 (如 /data/ucm-observability)",
-            foreground="#666666", wraplength=680, justify="left")
-        self.lbl_dir_hint.grid(row=5, column=0, columnspan=4, sticky="w", padx=6)
+            foreground="#666666", wraplength=500, justify="left")
+        self.lbl_dir_hint.grid(row=6, column=0, columnspan=4, sticky="w", padx=6)
         self.var_dir_info = tk.StringVar(
             value="连接执行机后将显示实际部署路径与磁盘剩余空间")
         ttk.Label(cfg, textvariable=self.var_dir_info,
                   foreground="#0a6cc9").grid(
-            row=6, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
+            row=7, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
 
         # vLLM 目标 (一个服务一个输入框, 避免用户手动换行)
         ttk.Label(cfg, text="vLLM 服务地址 (一个服务一个输入框):").grid(
-            row=7, column=0, columnspan=4, sticky="w", pady=(8, 0))
+            row=8, column=0, columnspan=4, sticky="w", pady=(8, 0))
         self.frm_targets = ttk.Frame(cfg)
-        self.frm_targets.grid(row=8, column=0, columnspan=4, sticky="ew", padx=6)
+        self.frm_targets.grid(row=9, column=0, columnspan=4, sticky="ew", padx=6)
         self.target_rows = []
         self._add_target_row(self.DEFAULT_TARGET)
 
         target_tools = ttk.Frame(cfg)
-        target_tools.grid(row=9, column=0, columnspan=4, sticky="w", padx=6, pady=(2, 0))
+        target_tools.grid(row=10, column=0, columnspan=4, sticky="w", padx=6, pady=(2, 0))
         ttk.Button(target_tools, text="+ 添加服务", width=10,
                    command=self._on_add_target).pack(side="left")
         self.lbl_target_hint = ttk.Label(
             target_tools,
             text="格式: 推荐 ip:port (例 10.0.1.9:8000); 兼容 http://ip:port 与 "
                  "http://ip:port/v1, 自动归一化",
-            foreground="#666666")
+            foreground="#666666", wraplength=430, justify="left")
         self.lbl_target_hint.pack(side="left", padx=(8, 0))
         ttk.Label(cfg, text="指标固定从服务 /metrics 采集 (/v1 是 OpenAI API 路径, 无需填写); "
                             "vLLM 与执行机同机时填 host.docker.internal:8000",
-                  foreground="#666666").grid(
-            row=10, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
+                  foreground="#666666", wraplength=500,
+                  justify="left").grid(
+            row=11, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 2))
 
         # 自定义面板
         dash_frame = ttk.Frame(cfg)
-        dash_frame.grid(row=11, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        dash_frame.grid(row=12, column=0, columnspan=4, sticky="ew", pady=(6, 0))
         ttk.Label(dash_frame, text="自定义面板 JSON (可选, 部署时一并导入):").pack(side="left")
         ttk.Button(dash_frame, text="添加文件…", command=self._on_add_dashboards).pack(
             side="left", padx=(8, 0))
@@ -404,7 +477,7 @@ class DeployApp(tk.Tk):
             side="left", padx=(4, 0))
         self.lst_dashboards = tk.Listbox(cfg, height=3, selectmode=tk.EXTENDED,
                                          exportselection=False, font=("Consolas", 9))
-        self.lst_dashboards.grid(row=12, column=0, columnspan=4, sticky="ew", padx=6, pady=3)
+        self.lst_dashboards.grid(row=13, column=0, columnspan=4, sticky="ew", padx=6, pady=3)
 
         # -- 右列: 部署进度 + 日志
         right = ttk.Frame(main)
@@ -445,6 +518,9 @@ class DeployApp(tk.Tk):
         self.btn_open.pack(side="left", padx=(8, 0))
         self.btn_uninstall = ttk.Button(actions, text="卸载…", command=self._on_uninstall)
         self.btn_uninstall.pack(side="left", padx=(8, 0))
+        self.btn_deployed = ttk.Button(actions, text="查看已部署…",
+                                       command=self._on_view_deployments)
+        self.btn_deployed.pack(side="left", padx=(8, 0))
         ttk.Button(actions, text="清空日志", command=self._on_clear_log).pack(side="right")
         ttk.Button(actions, text="导出日志…", command=self._on_export_log).pack(side="right", padx=(8, 0))
 
@@ -514,6 +590,7 @@ class DeployApp(tk.Tk):
             state = "disabled" if busy else "normal"
             self.btn_deploy.config(state=state)
             self.btn_uninstall.config(state=state)
+            self.btn_deployed.config(state=state)
             self.btn_connect.config(state=state)
             self.btn_cancel.config(state="normal" if busy else "disabled")
         self.post(_apply)
@@ -550,8 +627,11 @@ class DeployApp(tk.Tk):
             self._set_targets(data["targets"])
         if data.get("deploy_dir"):
             self.var_deploy_dir.set(data["deploy_dir"])
-        if "offline_mode" in data:
-            self.var_offline.set(bool(data["offline_mode"]))
+        # 镜像获取方式: 新版三态键优先, 旧版布尔 offline_mode 兼容映射
+        mode = data.get("image_mode")
+        if mode not in ("online", "offline", "host"):
+            mode = "offline" if data.get("offline_mode") else "online"
+        self.var_image_mode.set(mode)
         for svc, path in (data.get("offline_tars") or {}).items():
             if svc not in ("prometheus", "grafana"):
                 continue
@@ -560,22 +640,14 @@ class DeployApp(tk.Tk):
         for name, var in (("prometheus_image", self.var_img_prom),
                           ("grafana_image", self.var_img_graf),
                           ("prometheus_port", self.var_port_prom),
-                          ("grafana_port", self.var_port_graf)):
+                          ("grafana_port", self.var_port_graf),
+                          ("prometheus_container", self.var_container_prom),
+                          ("grafana_container", self.var_container_graf)):
             if data.get(name):
                 var.set(str(data[name]))
         for path in data.get("custom_dashboards") or []:
             self._add_dashboard(path, quiet=True)
         self._apply_image_mode()
-
-    def _set_tar_path(self, svc, path, architecture=None):
-        """记录镜像包路径并更新展示文本 (选包与配置回填共用)."""
-        size_mb = os.path.getsize(path) / (1024.0 * 1024.0)
-        var = self.var_tar_prom if svc == "prometheus" else self.var_tar_graf
-        text = "%s (%.1f MB" % (os.path.basename(path), size_mb)
-        if architecture:
-            text += ", %s 架构" % architecture
-        var.set(text + ")")
-        self.offline_tars[svc] = path
 
     def _save_config(self):
         data = {
@@ -588,7 +660,9 @@ class DeployApp(tk.Tk):
             "grafana_image": self.var_img_graf.get().strip(),
             "prometheus_port": self.var_port_prom.get().strip(),
             "grafana_port": self.var_port_graf.get().strip(),
-            "offline_mode": self.var_offline.get(),
+            "prometheus_container": self.var_container_prom.get().strip(),
+            "grafana_container": self.var_container_graf.get().strip(),
+            "image_mode": self.var_image_mode.get(),
             "offline_tars": dict(self.offline_tars),
             "custom_dashboards": list(self._custom_dashboard_paths()),
         }
@@ -729,12 +803,12 @@ class DeployApp(tk.Tk):
             self.post(self.var_conn_state.set, "已连接 %s@%s" % (user, host))
             docker = DockerOps(self.remote, log=self.log)
             version = docker.check_docker()
-            self.post(self.set_status, "已连接 %s@%s (%s)" % (user, host, version))
+            self.set_status("已连接 %s@%s (%s)" % (user, host, version))
             self._refresh_dir_info()
         except Exception as exc:
             self.log("连接失败: %s" % exc, "error")
             self.post(self.var_conn_state.set, "连接失败")
-            self.post(self.set_status, "连接失败")
+            self.set_status("连接失败")
             self.notify("连接失败", str(exc), "error")
 
     def _on_disconnect(self):
@@ -792,27 +866,33 @@ class DeployApp(tk.Tk):
         """后台确保 SSH 连接并解析 home/初始目录, 再回到主线程开对话框."""
         try:
             if not self._ensure_deps():
-                self.post(self.set_status, "依赖缺失")
+                self.set_status("依赖缺失")
                 return
-            if not self.remote.is_connected():
-                host = self.var_host.get().strip()
-                port = int(self.var_port.get().strip() or "22")
-                user = self.var_user.get().strip()
-                password = self.var_password.get()
-                self.log("正在连接 %s@%s:%s ..." % (user, host, port))
-                self.remote.close()
-                self.remote.connect(host, port, user, password)
-                self.log("SSH 连接成功", "ok")
-                self.post(self.var_conn_state.set, "已连接 %s@%s" % (user, host))
+            self._ensure_connection()
             home = DockerOps(self.remote).home_dir()
             initial = resolve_deploy_dir(self.var_deploy_dir.get(), home)
             self.post(self._open_dir_browser, home, initial)
         except Exception as exc:
             self.log("无法打开目录浏览: %s" % exc, "error")
-            self.post(self.set_status, "目录浏览失败")
+            self.set_status("目录浏览失败")
             self.notify("无法浏览目录",
                         "连接/浏览执行机目录失败:\n%s\n\n请核对主机地址、端口、"
                         "用户名与密码 (可先点 \"连接测试\")" % exc, "error")
+
+    def _ensure_connection(self):
+        """确保 SSH 已连接 (未连接时用当前凭据连接); 由后台线程调用, 失败抛异常."""
+        if self.remote.is_connected():
+            return True
+        host = self.var_host.get().strip()
+        port = int(self.var_port.get().strip() or "22")
+        user = self.var_user.get().strip()
+        password = self.var_password.get()
+        self.log("正在连接 %s@%s:%s ..." % (user, host, port))
+        self.remote.close()
+        self.remote.connect(host, port, user, password)
+        self.log("SSH 连接成功", "ok")
+        self.post(self.var_conn_state.set, "已连接 %s@%s" % (user, host))
+        return True
 
     def _open_dir_browser(self, home, initial):
         """主线程打开远端目录浏览器 (连接与 home 已就绪)."""
@@ -828,19 +908,91 @@ class DeployApp(tk.Tk):
         RemoteDirBrowser(self, remote=self.remote, home=home, initial=initial,
                          on_choose=_chosen)
 
-    # ------------------------------------------------------------ 离线镜像包
+    # ------------------------------------------------------------ 镜像获取方式切换
 
     def _apply_image_mode(self):
-        """按联网/离线模式切换镜像名输入与镜像包选择区 (互斥, 端口常显)."""
-        offline = self.var_offline.get()
+        """按镜像获取方式 (联网/离线/执行机) 切换镜像输入区 (互斥, 端口常显)."""
+        mode = self.var_image_mode.get()
+        online = mode == "online"
+        offline = mode == "offline"
+        host = mode == "host"
         for frame in self.frm_img_online.values():
-            frame.grid_remove() if offline else frame.grid()
+            frame.grid() if online else frame.grid_remove()
+        for frame in self.frm_img_host.values():
+            frame.grid() if host else frame.grid_remove()
         for frame in self.frm_img_offline.values():
             frame.grid() if offline else frame.grid_remove()
         if offline:
             self.tar_hint_frame.grid()
         else:
             self.tar_hint_frame.grid_remove()
+
+    # ------------------------------------------------------------ 离线镜像包
+
+    def _tar_vars(self, svc):
+        """svc 对应的 (路径输入变量, 摘要提示变量)."""
+        if svc == "prometheus":
+            return self.var_tar_prom, self.var_tar_hint_prom
+        return self.var_tar_graf, self.var_tar_hint_graf
+
+    def _tar_path(self, svc) -> str:
+        """镜像包路径输入框的当前值 (已去空白)."""
+        return self._tar_vars(svc)[0].get().strip()
+
+    @property
+    def offline_tars(self) -> dict:
+        """已填写的镜像包路径 {svc: path} (空路径忽略; 文件是否存在另行校验)."""
+        tars = {}
+        for svc in ("prometheus", "grafana"):
+            path = self._tar_path(svc)
+            if path:
+                tars[svc] = path
+        return tars
+
+    def _tar_summary(self, path, info=None) -> str:
+        """镜像包摘要文本 (大小/包内镜像/架构), 供路径旁的灰字提示."""
+        try:
+            size_mb = os.path.getsize(path) / (1024.0 * 1024.0)
+        except OSError:
+            return ""
+        if info is None:
+            try:
+                info = peek_tar(path)
+            except DockerError as exc:
+                return "(包信息不可读: %s)" % exc
+        parts = ["%.1f MB" % size_mb]
+        if info.repo_tag:
+            parts.append("包内 %s" % info.repo_tag)
+        if info.architecture:
+            parts.append("%s 架构" % info.architecture)
+        return "(%s)" % ", ".join(parts)
+
+    def _set_tar_path(self, svc, path, info=None):
+        """写入镜像包路径输入框并刷新摘要 (选包/手输/配置回填共用)."""
+        _var, hint_var = self._tar_vars(svc)
+        _var.set(path)
+        hint_var.set(self._tar_summary(path, info=info))
+
+    def _on_tar_entry_changed(self, svc):
+        """镜像包路径输入框失焦: 手输/粘贴的路径同样预检并刷新摘要."""
+        if self.busy:
+            return
+        var, hint_var = self._tar_vars(svc)
+        path = var.get().strip()
+        if not path:
+            hint_var.set("")
+            return
+        path = os.path.normpath(path)
+        var.set(path)
+        if not os.path.isfile(path):
+            hint_var.set("(文件不存在: %s)" % path)
+            return
+        try:
+            info = peek_tar(path)
+        except DockerError as exc:
+            hint_var.set("(镜像包无效, 部署时将被拒绝: %s)" % exc)
+            return
+        hint_var.set(self._tar_summary(path, info=info))
 
     def _on_pick_tar(self, svc):
         if self.busy:
@@ -861,11 +1013,69 @@ class DeployApp(tk.Tk):
         except DockerError as exc:
             messagebox.showerror("镜像包无效", "%s\n\n文件: %s" % (exc, path))
             return
-        # 真正保存路径, 部署时直接使用 (不再仅作展示)
-        self._set_tar_path(svc, path, architecture=info.architecture)
+        # 真正保存路径 (输入框显示完整本地路径, 可继续手改), 部署时直接使用
+        self._set_tar_path(svc, path, info=info)
         self.log("已选择 %s 离线镜像包: %s" % (svc, path))
         self.log("包内镜像: %s (架构: %s)"
                  % (info.repo_tag or "未知", info.architecture or "未知"))
+
+    # ------------------------------------------------------------ 执行机镜像选择
+
+    def _on_pick_host_image(self, svc):
+        """打开执行机镜像选择器; 未连接时先用当前凭据自动连接."""
+        if self.busy:
+            return
+        host = self.var_host.get().strip()
+        user = self.var_user.get().strip()
+        if not host or not user:
+            messagebox.showerror("缺少信息", "请先填写执行机主机地址和用户名")
+            return
+        self.set_status("正在获取执行机镜像列表...")
+        threading.Thread(target=self._worker_pick_host_image, args=(svc,),
+                         daemon=True).start()
+
+    def _worker_pick_host_image(self, svc):
+        """后台确保 SSH 连接并列出执行机本地镜像, 回主线程开选择对话框."""
+        try:
+            if not self._ensure_deps():
+                self.set_status("依赖缺失")
+                return
+            self._ensure_connection()
+            images = DockerOps(self.remote).list_images()
+            if not images:
+                self.log("执行机上没有本地镜像 (docker images 为空)", "warn")
+                self.set_status("执行机无可用镜像")
+                self.post(self.notify, "无可用镜像",
+                          "执行机上没有任何本地镜像 (docker images 为空).\n"
+                          "请先在执行机上拉取/导入镜像, 或改用联网/离线模式获取镜像",
+                          "warn")
+                return
+            self.post(self._open_host_image_picker, svc, images)
+        except Exception as exc:
+            self.log("无法列出执行机镜像: %s" % exc, "error")
+            self.set_status("获取镜像列表失败")
+            self.post(self.notify, "无法选择执行机镜像",
+                      "连接执行机或列出镜像失败:\n%s\n\n请核对主机地址、端口、"
+                      "用户名与密码 (可先点 \"连接测试\")" % exc, "error")
+
+    def _open_host_image_picker(self, svc, images):
+        """主线程打开执行机镜像选择对话框 (连接与列表已就绪)."""
+        if self.busy:
+            return
+
+        def _chosen(image, kind, arch):
+            var = self.var_img_prom if svc == "prometheus" else self.var_img_graf
+            var.set(image)
+            kind_names = {"prometheus": "Prometheus", "grafana": "Grafana",
+                          "unknown": "未识别", None: "未知"}
+            self.log("已选择执行机镜像: %s (用途: %s, 架构: %s)"
+                     % (image, kind_names.get(kind, kind), arch or "未知"))
+            self.set_status("%s 镜像: %s"
+                            % ("Prometheus" if svc == "prometheus" else "Grafana",
+                               image))
+
+        HostImagePicker(self, remote=self.remote, svc=svc, images=images,
+                        on_choose=_chosen)
 
     # ------------------------------------------------------------ 自定义面板
 
@@ -921,22 +1131,31 @@ class DeployApp(tk.Tk):
             grafana_image=self.var_img_graf.get().strip(),
             prometheus_port=int(self.var_port_prom.get().strip()),
             grafana_port=int(self.var_port_graf.get().strip()),
+            prometheus_container=self.var_container_prom.get().strip()
+                                  or "prometheus_server",
+            grafana_container=self.var_container_graf.get().strip()
+                              or "grafana_server",
             vllm_targets=targets,
             deploy_dir=self.var_deploy_dir.get().strip() or "~/ucm-observability",
             custom_dashboards=list(self._custom_dashboard_paths()),
-            offline_mode=self.var_offline.get(),
+            image_mode=self.var_image_mode.get(),
             offline_tars=self._collect_offline_tars(),
         )
 
     def _collect_offline_tars(self):
-        """离线模式下返回已选且存在的镜像包路径 (联网模式忽略镜像包)."""
-        if not self.var_offline.get():
+        """离线模式下返回已填写的镜像包路径 (其他模式忽略镜像包).
+
+        文件是否真的存在由 _on_deploy / 部署管线校验 (路径允许先填后补文件).
+        """
+        if self.var_image_mode.get() != "offline":
             return {}
-        tars = {}
-        for svc, path in self.offline_tars.items():
-            if path and os.path.isfile(path):
-                tars[svc] = path
-        return tars
+        return dict(self.offline_tars)
+
+    _IMAGE_MODE_LABELS = {
+        "online": "联网自动 docker pull",
+        "offline": "离线导入本地镜像包",
+        "host": "使用执行机已有镜像",
+    }
 
     def _on_deploy(self):
         if self.busy:
@@ -962,21 +1181,34 @@ class DeployApp(tk.Tk):
                     "(镜像不在执行机上时无法部署, 可点击界面中的下载地址获取)"
                     % "、".join(missing))
                 return
+            bad = ["%s 镜像包文件不存在: %s"
+                   % (svc, config.offline_tars[svc])
+                   for svc in ("prometheus", "grafana")
+                   if config.offline_tars.get(svc)
+                   and not os.path.isfile(config.offline_tars[svc])]
+            if bad:
+                messagebox.showerror(
+                    "镜像包不可用", "\n".join(bad) +
+                    "\n\n请核对镜像包路径 (可在输入框中直接修改)")
+                return
         else:
             empty = [name for name, value in
                      (("Prometheus", config.prometheus_image),
                       ("Grafana", config.grafana_image)) if not value]
             if empty:
+                mode_name = "执行机镜像" if config.host_mode else "联网"
                 messagebox.showerror(
-                    "缺少镜像名", "联网模式下需要填写: %s 的镜像名" % "、".join(empty))
+                    "缺少镜像名",
+                    "%s模式下需要填写/选择: %s 的镜像名" % (mode_name, "、".join(empty)))
                 return
         self._save_config()
         self.cancel_event.clear()
         self._set_busy(True)
         self.step_panel.set_steps(DeployPipeline.STEPS)
         self.log("==== 开始部署 ====")
-        self.log("镜像获取方式: %s" % ("离线导入本地镜像包" if config.offline_mode
-                                      else "联网自动 docker pull"))
+        self.log("镜像获取方式: %s"
+                 % self._IMAGE_MODE_LABELS.get(config.image_mode,
+                                               config.image_mode))
         self.log("执行机: %s@%s:%s  目标: %s"
                  % (config.username, config.host, config.port,
                     ", ".join(config.vllm_targets)))
@@ -1033,34 +1265,110 @@ class DeployApp(tk.Tk):
         self.log("打开浏览器: %s" % self.grafana_url)
         webbrowser.open(self.grafana_url)
 
+    # ------------------------------------------------------------ 已部署服务探测
+
+    def _on_view_deployments(self):
+        """探测执行机上由本工具部署的监控栈 (容器标签 + 部署标记文件)."""
+        if self.busy:
+            return
+        host = self.var_host.get().strip()
+        user = self.var_user.get().strip()
+        if not host or not user:
+            messagebox.showerror("缺少信息", "请先填写执行机主机地址和用户名")
+            return
+        self.set_status("正在探测执行机上的已部署服务...")
+        threading.Thread(target=self._worker_detect_deployments,
+                         daemon=True).start()
+
+    def _worker_detect_deployments(self):
+        """后台确保 SSH 连接并探测已部署服务, 回主线程开查看对话框."""
+        try:
+            if not self._ensure_deps():
+                self.set_status("依赖缺失")
+                return
+            self._ensure_connection()
+            docker = DockerOps(self.remote)
+            self.set_status("正在读取部署信息...")
+            items = docker.find_deployments(
+                extra_dirs=[self._current_remote_dir()])
+            self.post(self._open_deployments_dialog, items)
+        except Exception as exc:  # noqa: BLE001
+            self.log("无法探测已部署服务: %s" % exc, "error")
+            self.set_status("探测已部署服务失败")
+            self.post(self.notify, "无法探测已部署服务",
+                      "连接执行机或读取部署信息失败:\n%s\n\n请核对主机地址、"
+                      "端口、用户名与密码 (可先点 \"连接测试\")" % exc, "error")
+
+    def _open_deployments_dialog(self, items):
+        """主线程打开已部署服务对话框 (连接与探测结果已就绪)."""
+        if self.busy:
+            return
+        if not items:
+            self.set_status("未发现已部署服务")
+            self.log("执行机上没有发现本工具部署的监控栈 "
+                     "(容器 prometheus_server / grafana_server 与部署标记文件均未命中)")
+            self.notify("未发现已部署服务",
+                        "执行机上没有探测到本工具部署的监控栈。\n"
+                        "如需重新部署, 直接填写配置后点 \"开始部署\" 即可。", "warn")
+            return
+
+        def _uninstall(remote_dir):
+            if not self.remote.is_connected():
+                messagebox.showerror("未连接", "请先连接到执行机 (连接测试)")
+                return
+            self._confirm_and_uninstall(remote_dir)
+
+        def _use_dir(remote_dir):
+            self.var_deploy_dir.set(remote_dir)
+            self.set_status("部署目录: %s" % remote_dir)
+            self.log("已载入部署目录: %s (可直接重新部署)" % remote_dir)
+            self._refresh_dir_info_async()
+
+        DeploymentsDialog(self, items=items, on_uninstall=_uninstall,
+                          on_use_dir=_use_dir)
+
     # ------------------------------------------------------------ 卸载
 
     def _on_uninstall(self):
+        """卸载界面当前配置的部署目录 (传统入口)."""
         if self.busy:
             return
         if not self.remote.is_connected():
             messagebox.showerror("未连接", "请先连接到执行机 (连接测试)")
             return
+        self._confirm_and_uninstall(self._current_remote_dir())
+
+    def _confirm_and_uninstall(self, remote_dir):
+        """确认后卸载指定目录的部署 (含目录未知拦截与数据去留询问)."""
+        if self.busy:
+            return
+        if not remote_dir:
+            messagebox.showerror("无法卸载",
+                                 "未能确定该部署的目录 (容器缺少 compose 标签),\n"
+                                 "请在执行机上手动清理容器")
+            return
         if not messagebox.askyesno(
                 "确认卸载",
-                "将在执行机上执行 docker compose down 停止并移除容器.\n是否继续?"):
+                "将在执行机上停止并移除 %s 的监控栈容器 (自动探测 docker compose / "
+                "docker-compose).\n是否继续?" % remote_dir):
             return
         remove_data = messagebox.askyesno(
             "数据目录",
-            "是否同时删除部署目录与历史数据 (~/ucm-observability, 含 Prometheus 指标与 Grafana 配置)?\n"
-            "选择\"否\"将保留数据目录.")
+            "是否同时删除部署目录与历史数据 (%s, 含 Prometheus 指标与 Grafana 配置)?\n"
+            "选择\"否\"将保留数据目录." % remote_dir)
         self._set_busy(True)
         self.step_panel.set_steps(UninstallFlow.STEPS)
         self.log("==== 开始卸载 ====")
-        threading.Thread(target=self._worker_uninstall, args=(remove_data,),
-                         daemon=True).start()
+        self.log("卸载目标目录: %s" % remote_dir)
+        threading.Thread(target=self._worker_uninstall,
+                         args=(remove_data, remote_dir), daemon=True).start()
 
-    def _worker_uninstall(self, remove_data):
+    def _worker_uninstall(self, remove_data, remote_dir):
         try:
             events = UiEvents(self)
             docker = DockerOps(self.remote, log=events.on_log,
                                cancelled=self.cancel_event.is_set)
-            flow = UninstallFlow(docker, self._current_remote_dir(), events,
+            flow = UninstallFlow(docker, remote_dir, events,
                                  remove_data=remove_data)
             ok = flow.run()
             if ok:

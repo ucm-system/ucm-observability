@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import json
 import re
 import shlex
 import shutil
@@ -22,13 +23,21 @@ from typing import Callable, Dict, List, Optional
 
 import yaml
 
+from .. import __version__
 from ..resources import (DASHBOARDS_DIR, DATASOURCE_YML, PROVIDER_YML,
                          load_compose_template, load_prometheus_template)
 from .dashboards import collect_dashboards, write_dashboards
-from .docker import (DockerError, DockerOps, excerpt, normalize_image,
-                     peek_tar)
+from .docker import (DEPLOYMENT_MARKER, DockerError, DockerOps, excerpt,
+                     normalize_image, peek_tar, same_image_id, short_image_id)
 
 TARGET_RE = re.compile(r"^(\[[0-9a-fA-F:]+\]|[\w.-]+):(\d+)$")
+
+# Docker 容器名: 字母/数字开头, 其后可为 字母 数字 下划线 点 连字符
+CONTAINER_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+
+# 容器名缺省值 (与 compose 模板一致; DeployConfig 字段为空时回退)
+DEFAULT_CONTAINERS = {"prometheus": "prometheus_server",
+                      "grafana": "grafana_server"}
 
 MAX_IMAGE_ATTEMPTS = 3
 
@@ -38,6 +47,10 @@ MIN_FREE_MB_WARN = 2048
 # Prometheus 指标保留上限 (时间与容量先到为准), 防止监控数据写满磁盘
 PROMETHEUS_RETENTION_TIME = "15d"
 PROMETHEUS_RETENTION_SIZE = "10GB"
+
+# 数据目录 bind-mount 后归镜像容器内用户写入 (chown 属主, 非 root 登录回退 chmod)
+PROMETHEUS_DATA_OWNER = "65534:65534"   # prom/prometheus 镜像内为 nobody
+GRAFANA_DATA_OWNER = "472:472"          # grafana/grafana 镜像内为 grafana
 
 
 class DeployFailed(RuntimeError):
@@ -111,12 +124,36 @@ class DeployConfig:
     grafana_image: str = "grafana/grafana:latest"
     prometheus_port: int = 9090
     grafana_port: int = 3000
+    # 容器名 (docker 容器名全主机唯一): 默认沿用模板内置名; 同机部署第二套
+    # 监控栈时改容器名避开与第一套的冲突 (否则 compose up 报
+    # "The container name ... is already in use")
+    prometheus_container: str = "prometheus_server"
+    grafana_container: str = "grafana_server"
     vllm_targets: List[str] = field(default_factory=list)
     deploy_dir: str = "~/ucm-observability"
     custom_dashboards: List[str] = field(default_factory=list)
-    offline_mode: bool = False
+    # 镜像获取方式三选一: online=联网 docker pull / offline=上传本地镜像包 / host=用执行机已有镜像
+    image_mode: str = "online"
     offline_tars: Dict[str, str] = field(default_factory=dict)
-    health_timeout: float = 90.0
+    health_timeout: float = 300.0
+
+    def __post_init__(self):
+        # 兼容旧布尔写法 (旧配置文件/旧调用方传 offline_mode 布尔)
+        if isinstance(self.image_mode, bool):
+            self.image_mode = "offline" if self.image_mode else "online"
+        elif self.image_mode not in ("online", "offline", "host"):
+            raise ValueError(
+                "未知的镜像获取方式: %r (应为 online/offline/host)" % (self.image_mode,))
+
+    @property
+    def offline_mode(self) -> bool:
+        """是否离线模式 (向后兼容的只读视图)."""
+        return self.image_mode == "offline"
+
+    @property
+    def host_mode(self) -> bool:
+        """是否执行机镜像模式 (直接使用执行机上已有镜像, 不 pull 不导入)."""
+        return self.image_mode == "host"
 
 
 @dataclass
@@ -212,6 +249,13 @@ class DeployPipeline:
             "prometheus": normalize_image(self.config.prometheus_image),
             "grafana": normalize_image(self.config.grafana_image),
         }
+        # 容器名: 空值回退默认 (与模板内置名一致), 去空白
+        self._containers = {
+            "prometheus": (self.config.prometheus_container or "").strip()
+                          or DEFAULT_CONTAINERS["prometheus"],
+            "grafana": (self.config.grafana_container or "").strip()
+                       or DEFAULT_CONTAINERS["grafana"],
+        }
         aborting = False
         cancelled = False
         failure: Optional[Exception] = None
@@ -290,6 +334,13 @@ class DeployPipeline:
                            ("Grafana", config.grafana_port)):
             if not (1 <= int(port) <= 65535):
                 raise DeployFailed("%s 端口无效: %s" % (name, port))
+        for name, cname in (("Prometheus", config.prometheus_container),
+                            ("Grafana", config.grafana_container)):
+            cname = (cname or "").strip()
+            if not CONTAINER_NAME_RE.match(cname):
+                raise DeployFailed(
+                    "%s 容器名无效: %r (须以字母/数字开头, 只含 字母 数字 _ . -)"
+                    % (name, cname))
         if not config.vllm_targets:
             raise DeployFailed("请至少填写一个 vLLM 服务地址 (host:port)")
         for image in (config.prometheus_image, config.grafana_image):
@@ -328,8 +379,11 @@ class DeployPipeline:
         self._remote_dir = resolve_deploy_dir(self.config.deploy_dir, home)
         self.log("部署目录: %s" % self._remote_dir)
         free_mb = self._check_disk(step)
+        self._check_fs_type(step)
         ports = (self.config.prometheus_port, self.config.grafana_port)
-        conflicts = self.docker.port_conflicts(ports)
+        # own_dir=self._remote_dir: 只豁免本部署目录容器的端口 —
+        # 其它容器(含同机另一套监控栈)占用的端口必须确认, 不能放行到 compose up 才炸
+        conflicts = self.docker.port_conflicts(ports, own_dir=self._remote_dir)
         if conflicts:
             self.log(
                 "端口被其他进程占用: %s" % ", ".join(str(p) for p in conflicts),
@@ -374,6 +428,33 @@ class DeployPipeline:
             self.log("用户选择继续 (磁盘剩余 %s)" % format_free_mb(free_mb), "warn")
         return free_mb
 
+    def _check_fs_type(self, step: StepInfo) -> str:
+        """部署目录文件系统检查: NFS 上部署需用户确认 (见下方确认框说明)."""
+        fs_type = self.docker.filesystem_type(self._remote_dir)
+        if not fs_type:
+            self.log("无法识别部署目录文件系统类型, 跳过文件系统检查", "warn")
+            return ""
+        self.log("部署目录文件系统: %s" % fs_type)
+        if fs_type.lower().startswith("nfs"):
+            # Prometheus 官方不支持 NFS 存 TSDB (数据损坏风险); Grafana 首次
+            # 启动的 sqlite 建库在 NFS 上可能极慢甚至锁死 (健康检查超时主因)
+            ok = self.interaction.confirm(
+                "部署目录在 NFS 上",
+                "部署目录 %s 位于 NFS 文件系统 (%s).\n\n"
+                "Prometheus 官方不支持 NFS 存储监控数据 (有数据损坏风险); "
+                "Grafana 首次启动的 sqlite 建库在 NFS 上可能极慢甚至卡死, "
+                "是健康检查超时的常见原因.\n"
+                "建议把部署目录改到本地磁盘 (如 /data/ucm-observability).\n\n"
+                "是否仍要在 NFS 上继续部署?" % (self._remote_dir, fs_type),
+            )
+            if not ok:
+                raise DeployFailed(
+                    "部署目录 %s 在 NFS 文件系统上: 建议改用本地磁盘目录后重新部署"
+                    % self._remote_dir
+                )
+            self.log("用户选择在 NFS 部署目录上继续 (%s)" % fs_type, "warn")
+        return fs_type
+
     def _step_images(self, step: StepInfo) -> str:
         summary = []
         for svc in ("prometheus", "grafana"):
@@ -381,17 +462,65 @@ class DeployPipeline:
             summary.append("%s: %s" % (svc, self._ensure_image(step, svc)))
         return "; ".join(summary)
 
+    def _check_image_arch(self, step: StepInfo, svc: str, image: str):
+        """在线路径镜像架构校验 (已存在 / pull 后), 与离线包路径的清单校验对齐.
+
+        执行机上现存的镜像可能是别处导入/错误镜像源拉取的, 实际架构与
+        执行机 CPU 不符时启动即崩 (或执行报 exec format error); 无法读取
+        架构时跳过校验 (不阻断部署).
+        """
+        if not self._remote_arch:
+            return
+        arch = self.docker.image_arch(image)
+        if not arch:
+            self.log("[%s] 无法读取镜像 %s 的架构信息, 跳过架构校验"
+                     % (svc, image), "warn")
+            return
+        if arch == self._remote_arch:
+            self.log("[%s] 镜像架构匹配: %s (%s)" % (svc, image, arch))
+            return
+        ok = self.interaction.confirm(
+            "镜像架构不匹配",
+            "镜像 %s 在执行机上的实际架构为 %s, 与执行机 CPU 架构 (%s) 不符.\n\n"
+            "架构不符的镜像通常无法运行 (启动即崩溃或健康检查失败).\n"
+            "建议检查镜像源是否按执行机架构提供镜像 (如显式指定带架构后缀的 tag).\n"
+            "是否仍要使用该镜像继续部署?"
+            % (image, arch, self._remote_arch),
+        )
+        if not ok:
+            raise DeployFailed(
+                "镜像 %s 架构 (%s) 与执行机 CPU 架构 (%s) 不匹配: "
+                "请改用 %s 架构的镜像" % (image, arch, self._remote_arch,
+                                          self._remote_arch)
+            )
+        self.log("[%s] 用户选择继续使用架构不匹配的镜像 (%s, 执行机 %s)"
+                 % (svc, image, self._remote_arch), "warn")
+
     def _ensure_image(self, step: StepInfo, svc: str) -> str:
         image = self._images[svc]
         self._progress(step, "[%s] 检查镜像 %s ..." % (svc, image))
-        if self.docker.image_exists(image):
-            self._progress(step, "[%s] 镜像已存在, 跳过下载" % svc)
-            return image
+        # 执行机镜像模式: 只认执行机上已有的镜像, 绝不 pull / 导入
+        if self.config.host_mode:
+            return self._use_host_image(step, svc, image)
 
         preselected = self.config.offline_tars.get(svc)
         if preselected and not os.path.isfile(preselected):
             self.log("[%s] 预选镜像包已不存在, 忽略: %s" % (svc, preselected), "warn")
             preselected = None
+
+        if self.docker.image_exists(image):
+            if not preselected:
+                # 未提供镜像包: 执行机上已有同名镜像即可复用
+                self._progress(step, "[%s] 镜像已存在, 跳过下载" % svc)
+                self._check_image_arch(step, svc, image)
+                return image
+            # 提供了镜像包: 同名镜像内容未必相同 (旧构建/坏镜像/同名异包),
+            # 必须比对镜像 ID — 只有内容一致才复用, 否则重新导入覆盖标签,
+            # 不然旧镜像顶着同名标签继续被 compose 使用, 用户传的包形同虚设
+            if self._check_tar_matches_host(step, svc, image, preselected):
+                self._check_image_arch(step, svc, image)
+                return image
+            # 不一致 / 无法比对: 落到下方离线/预选分支, 按镜像包重新导入
 
         # 离线模式: 只用本地镜像包, 绝不 docker pull
         if self.config.offline_mode:
@@ -413,6 +542,7 @@ class DeployPipeline:
         self._progress(step, "[%s] 镜像 %s 不存在, 自动 docker pull ..." % (svc, image))
         result = self._pull(step, image)
         if result.code == 0 and self.docker.image_exists(image):
+            self._check_image_arch(step, svc, image)
             return image
 
         reason = excerpt(result.out or "无输出")
@@ -424,6 +554,7 @@ class DeployPipeline:
                 self.log("[%s] 重试 docker pull (第 %d 次) ..." % (svc, attempt))
                 result = self._pull(step, image)
                 if result.code == 0 and self.docker.image_exists(image):
+                    self._check_image_arch(step, svc, image)
                     return image
                 reason = excerpt(result.out or "无输出")
                 continue
@@ -436,6 +567,81 @@ class DeployPipeline:
         raise DeployFailed(
             "镜像准备失败: %s (已尝试 %d 次仍无法获取)" % (image, MAX_IMAGE_ATTEMPTS)
         )
+
+    def _check_tar_matches_host(self, step: StepInfo, svc: str, image: str,
+                                local_tar: str) -> bool:
+        """执行机上已有同名镜像时, 比对镜像包内容 (镜像 ID).
+
+        - 一致 -> True: 直接复用执行机镜像 (日志明确告知, 不再上传导入);
+        - 不一致 -> False: 日志说明差异, 按镜像包重新导入 (load 会把同名
+          标签指向包内镜像, 旧镜像变为悬空 <none>);
+        - 无法比对 (包无 ID / inspect 失败) -> False: 保守按包导入 —
+          用户既然指定了包, 拿不到证据就不应沿用执行机上的旧镜像.
+        """
+        try:
+            info = peek_tar(local_tar)
+        except DockerError:
+            return False   # 无效包: 交给 _load_tar 的预检给出完整报错
+        host_id = self.docker.image_id(image)
+        if same_image_id(host_id, info.image_id):
+            message = ("[%s] 执行机已有镜像与镜像包内容一致 (ID %s), "
+                       "直接使用执行机已有镜像, 跳过导入"
+                       % (svc, short_image_id(host_id)))
+            self._progress(step, message)
+            self.log(message, "ok")
+            return True
+        if host_id is None or info.image_id is None:
+            self.log("[%s] 无法比对执行机镜像与镜像包 (执行机 ID: %s, 镜像包 ID: %s), "
+                     "按镜像包重新导入"
+                     % (svc, host_id or "未知", info.image_id or "未知"), "warn")
+        else:
+            self.log("[%s] 执行机已有镜像 %s 与镜像包不一致 (执行机 %s, 镜像包 %s), "
+                     "将重新导入镜像包覆盖同名标签"
+                     % (svc, image, short_image_id(host_id),
+                        short_image_id(info.image_id)), "warn")
+        return False
+
+    def _use_host_image(self, step: StepInfo, svc: str, image: str) -> str:
+        """执行机镜像模式: 校验镜像在执行机上且用途匹配后直接使用.
+
+        该模式面向"执行机上已手动拉好/导入镜像"的场景 (如离线机房先在
+        执行机 docker load 过): UI 端从 docker images 列表选择镜像名并即时
+        校验用途; 这里在部署时再校验一遍, 防止手输镜像名或镜像被删后
+        静默走向 pull (与用户"用本机镜像"的意图相悖).
+        """
+        if not self.docker.image_exists(image):
+            raise DeployFailed(
+                "执行机镜像模式下, 服务 [%s] 的镜像 %s 不在执行机上: "
+                "请点 \"选择执行机镜像…\" 从执行机已有镜像中选取, "
+                "或切换为联网/离线模式" % (svc, image))
+        self._check_image_kind(step, svc, image)
+        self._check_image_arch(step, svc, image)
+        self.log("[%s] 使用执行机已有镜像: %s" % (svc, image))
+        return image
+
+    def _check_image_kind(self, step: StepInfo, svc: str, image: str):
+        """校验镜像用途与服务匹配 (依据 entrypoint/cmd 关键字, docker.image_kind).
+
+        不匹配 (拿 Grafana 镜像当 Prometheus 用) 是确定性错误, 直接失败;
+        识别不出 (自建镜像) 只警告不阻断; inspect 失败 (老 docker) 跳过.
+        """
+        kind = self.docker.image_kind(image)
+        if kind is None:
+            self.log("[%s] 无法读取镜像 %s 的启动命令, 跳过用途校验" % (svc, image),
+                     "warn")
+            return
+        if kind == svc:
+            self.log("[%s] 镜像用途校验通过: %s" % (svc, image))
+            return
+        if kind == "unknown":
+            self.log("[%s] 无法识别镜像 %s 的用途 (自建镜像?), 按选择继续"
+                     % (svc, image), "warn")
+            return
+        names = {"prometheus": "Prometheus", "grafana": "Grafana"}
+        raise DeployFailed(
+            "镜像用途不匹配: %s 是 %s 镜像, 不是服务 [%s] 需要的 %s 镜像. "
+            "请在 \"选择执行机镜像…\" 中改选正确镜像, 或切换镜像获取方式"
+            % (image, names.get(kind, kind), svc, names[svc]))
 
     # docker pull 输出中的重复性进度行 (可带 layer ID 前缀 "abc123: ");
     # 仅节流进主日志, 步骤详情仍逐行刷新
@@ -538,7 +744,33 @@ class DeployPipeline:
         write_dashboards(items, os.path.join(self._staging, "dashboards"))
         self.log("待导入面板 %d 个: %s"
                  % (len(items), ", ".join(item.title for item in items)))
+        self._stage_deploy_marker()
         return "配置已生成 (面板 %d 个)" % len(items)
+
+    def _stage_deploy_marker(self):
+        """部署标记文件 (随部署文件上传到部署目录).
+
+        供本工具日后探测/展示/卸载: DockerOps.find_deployments 读取
+        (容器 compose 标签定位目录, 标记文件补充部署信息). 只记录非敏感
+        信息 — 镜像/端口/采集目标/时间, 绝不写密码.
+        """
+        info = {
+            "schema": "ucmobs-deploy/1",
+            "tool_version": __version__,
+            "deployed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "host": self.config.host,
+            "remote_dir": self._remote_dir,
+            "image_mode": self.config.image_mode,
+            "images": dict(self._images),
+            "containers": dict(self._containers),
+            "ports": {"prometheus": int(self.config.prometheus_port),
+                      "grafana": int(self.config.grafana_port)},
+            "vllm_targets": list(self.config.vllm_targets),
+            "custom_dashboards": len(self.config.custom_dashboards),
+        }
+        path = os.path.join(self._staging, DEPLOYMENT_MARKER)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(info, fh, ensure_ascii=False, indent=2)
 
     def _stage_prometheus(self):
         data = load_prometheus_template()
@@ -578,6 +810,9 @@ class DeployPipeline:
                 continue
             if image:
                 service["image"] = image
+            # 容器名可配置: docker 容器名全主机唯一, 同机第二套栈必须改名,
+            # 否则 compose up 报 "The container name ... is already in use"
+            service["container_name"] = self._containers[svc]
             service["ports"] = [ports[svc]]
             service["restart"] = "unless-stopped"
             if svc == "prometheus":
@@ -594,6 +829,13 @@ class DeployPipeline:
                      self._remote_dir + "/prom-data",
                      self._remote_dir + "/grafana-data"]
         self.docker.make_dirs(*data_dirs)
+        # 数据目录是 bind mount, 需放行给镜像容器内用户 (nobody/grafana) 写入,
+        # 否则容器启动后写入数据目录 permission denied 会反复重启
+        self._progress(step, "放行数据目录写权限 (prometheus=nobody, grafana=grafana) ...")
+        self.docker.grant_dir_write(self._remote_dir + "/prom-data",
+                                    PROMETHEUS_DATA_OWNER)
+        self.docker.grant_dir_write(self._remote_dir + "/grafana-data",
+                                    GRAFANA_DATA_OWNER)
         self._progress(step, "上传部署文件到 %s ..." % self._remote_dir)
 
         def _on_file(rel: str, index: int, count: int):
@@ -641,7 +883,30 @@ class DeployPipeline:
             if logs.out.strip():
                 self.log("---- docker compose logs ----", "error")
                 self.log(logs.out.strip(), "error")
-            raise DeployFailed("Grafana 健康检查超时, 服务未就绪, 详见日志")
+            grafana_logs = self.docker.compose_logs(self._remote_dir, tail=80,
+                                                    service="grafana")
+            if grafana_logs.out.strip():
+                self.log("---- docker compose logs grafana ----", "error")
+                self.log(grafana_logs.out.strip(), "error")
+            # 超时后区分两种情况: 容器还在运行 -> 多半是首次启动建库慢;
+            # 容器已退出/重启 -> 崩溃, 提示语不同
+            ps_again = self.docker.compose_ps(self._remote_dir)
+            if self.docker.all_containers_up(ps_again.out):
+                hint = ""
+                if not grafana_logs.out.strip():
+                    hint = (" (Grafana 无任何日志输出, 疑似卡在启动早期或启动即崩溃 — "
+                            "NFS 上的 sqlite 初始化可能锁死进程或触发段错误, "
+                            "请核对容器退出码)")
+                raise DeployFailed(
+                    "Grafana 健康检查超时 (%.0fs): 容器均在运行但 Grafana 尚未应答%s — "
+                    "首次启动建库较慢 (NFS/慢磁盘常见), 稍候通常即可就绪, "
+                    "可用浏览器访问 Grafana 面板确认; 详见日志"
+                    % (self.config.health_timeout, hint)
+                )
+            raise DeployFailed(
+                "Grafana 健康检查超时 (%.0fs), 且容器已退出或重启中 "
+                "(疑似崩溃, 而非启动慢), 详见日志" % self.config.health_timeout
+            )
         return "Prometheus 与 Grafana 均已就绪"
 
     def _step_done(self, step: StepInfo) -> str:
@@ -703,6 +968,11 @@ class UninstallFlow:
         if not self._remote_dir_exists():
             self.events.on_log("部署目录不存在, 无需停止: %s" % self.remote_dir)
             return "无已部署服务"
+        # 卸载不走部署流水线的 env 步骤, compose 形式 (插件版 `docker compose` /
+        # 独立版 `docker-compose`) 从未被探测, DockerOps 默认按插件版拼命令 —
+        # 只有独立版 docker-compose 的执行机会报 'compose' is not a docker
+        # command. 先探测再 down.
+        self.docker.ensure_compose()
         result = self.docker.compose_down(
             self.remote_dir,
             on_line=lambda line: self.events.on_progress(step, line),

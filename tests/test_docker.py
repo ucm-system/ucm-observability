@@ -106,6 +106,26 @@ def test_image_exists_false_on_empty():
     assert docker.image_exists("prom/prometheus") is False
 
 
+def test_image_arch_parses_inspect_output():
+    docker, client = make_docker(
+        handlers={"docker image inspect": FakeExec(out="linux/arm64\n")})
+    assert docker.image_arch("grafana/grafana:latest") == "arm64"
+    assert "docker image inspect --format" in client.commands[0]
+
+
+def test_image_arch_normalizes_and_handles_failure():
+    # uname 写法 (aarch64) 归一化为 arm64
+    docker, _ = make_docker(
+        handlers={"docker image inspect": FakeExec(out="linux/aarch64\n")})
+    assert docker.image_arch("x") == "arm64"
+    # inspect 失败 / 输出为空 -> None (上层跳过校验)
+    docker, _ = make_docker(
+        handlers={"docker image inspect": FakeExec(code=1, err="No such image")})
+    assert docker.image_arch("x") is None
+    docker, _ = make_docker(handlers={"docker image inspect": FakeExec(out="")})
+    assert docker.image_arch("x") is None
+
+
 def test_image_id_returns_first():
     docker, _ = make_docker(handlers={"docker images": FakeExec(out="sha256:abcd1234\n")})
     assert docker.image_id("grafana/grafana") == "sha256:abcd1234"
@@ -114,6 +134,46 @@ def test_image_id_returns_first():
 def test_image_id_none_when_absent():
     docker, _ = make_docker(handlers={"docker images": FakeExec(out="")})
     assert docker.image_id("grafana/grafana") is None
+
+
+def test_list_images_sorted_and_skips_dangling():
+    docker, client = make_docker(handlers={
+        "docker images": FakeExec(out="redis:7\n<none>:<none>\n"
+                                     "grafana/grafana:11.6.0\n"
+                                     "prom/prometheus:v3.13.0\n")})
+    assert docker.list_images() == ["grafana/grafana:11.6.0",
+                                    "prom/prometheus:v3.13.0", "redis:7"]
+    assert "docker images --format" in client.commands[0]
+
+
+def test_list_images_error_raises():
+    docker, _ = make_docker(handlers={
+        "docker images": FakeExec(code=1, err="docker daemon down")})
+    with pytest.raises(DockerError, match="无法列出执行机镜像"):
+        docker.list_images()
+
+
+def test_image_kind_by_entrypoint_cmd_keywords():
+    """用途识别依据 entrypoint/cmd 关键字 (重打标签的自建镜像同样可识别)."""
+    cases = [
+        ("[/bin/prometheus] []\n", "prometheus"),
+        ("[] [/usr/share/grafana/bin/grafana server]\n", "grafana"),
+        ("[/bin/prometheus] [--web.external-url=/grafana]\n", "unknown"),
+        ("[/app/server] []\n", "unknown"),
+    ]
+    for output, expected in cases:
+        docker, _ = make_docker(
+            handlers={"Config.Entrypoint": FakeExec(out=output)})
+        assert docker.image_kind("myrepo/renamed:latest") == expected, output
+
+
+def test_image_kind_inspect_failure_returns_none():
+    docker, _ = make_docker(
+        handlers={"docker image inspect": FakeExec(code=1, err="No such image")})
+    assert docker.image_kind("x") is None
+    docker, _ = make_docker(
+        handlers={"docker image inspect": FakeExec(out="")})
+    assert docker.image_kind("x") is None
 
 
 def test_pull_image_success_streams_lines():
@@ -237,12 +297,30 @@ def test_load_tar_image_id_only_gets_tagged(tmp_path):
         FakeExec(code=0),                                   # mkdir
         FakeExec(out="Loaded image ID: sha256:deadbeef\n"),  # load
         FakeExec(code=0),                                   # rm
-        FakeExec(out=""),                                   # image_exists check -> false
         FakeExec(code=0),                                   # docker tag
     ])
     effective = docker.load_tar("grafana", tar, "grafana/grafana:latest", "/remote/images")
     assert effective == "grafana/grafana:latest"
-    assert "docker tag sha256:deadbeef" in client.commands[4]
+    assert "docker tag sha256:deadbeef" in client.commands[3]
+
+
+def test_load_tar_package_name_wins_over_existing_target(tmp_path):
+    """包内 tag 与目标名不同时必须用包内名: 目标名可能仍指向执行机旧镜像.
+
+    (旧逻辑 "image in names or image_exists(image)" 会因目标名存在而返回
+    目标名 -> compose 继续用旧镜像, 用户上传的包形同虚设.)
+    """
+    tar = _write_tar(tmp_path, "off.tar")
+    docker, client = make_docker(execs=[
+        FakeExec(code=0),                                         # mkdir
+        FakeExec(out="Loaded image: prom/prometheus:v2.53.0\n"),  # load
+        FakeExec(code=0),                                         # rm
+    ])
+    effective = docker.load_tar("prometheus", tar, "prom/prometheus:latest",
+                               "/remote/images")
+    assert effective == "prom/prometheus:v2.53.0"
+    # 不查目标名存在性来短路 (那条路径会沿用旧镜像)
+    assert not any("{{.Repository}}" in cmd for cmd in client.commands)
 
 
 def test_load_tar_progress_callback_forwarded(tmp_path):
@@ -263,17 +341,17 @@ def test_load_tar_progress_callback_forwarded(tmp_path):
 
 
 def _docker_save_tar(tmp_path, name="img.tar", tag="prom/prometheus:latest",
-                     arch="amd64", layer_bytes=1024):
+                     arch="amd64", layer_bytes=1024, config_name="cfg.json"):
     """构造 docker save 形状的镜像包 (manifest.json + config)."""
     import io
     import json
     import tarfile
     path = tmp_path / name
-    manifest = json.dumps([{"Config": "cfg.json", "RepoTags": [tag],
+    manifest = json.dumps([{"Config": config_name, "RepoTags": [tag],
                             "Layers": ["layer/"]}], ensure_ascii=False)
     config = json.dumps({"architecture": arch, "os": "linux"})
     with tarfile.open(str(path), "w") as tar:
-        for fname, data in (("manifest.json", manifest), ("cfg.json", config)):
+        for fname, data in (("manifest.json", manifest), (config_name, config)):
             info = tarfile.TarInfo(fname)
             info.size = len(data.encode("utf-8"))
             tar.addfile(info, io.BytesIO(data.encode("utf-8")))
@@ -291,6 +369,34 @@ def test_peek_tar_reads_repo_tag_and_arch(tmp_path):
     info = peek_tar(tar)
     assert info.repo_tag == "grafana/grafana:latest"
     assert info.architecture == "arm64"  # uname 写法归一化
+    assert info.image_id is None         # 非哈希命名的 config 读不出 ID
+
+
+def test_peek_tar_reads_image_id(tmp_path):
+    """manifest 的 Config 字段名即镜像 ID: 老格式 <hex>.json / OCI blobs/sha256/<hex>."""
+    from ucmobs.core.docker import peek_tar
+    hex_id = "ab12cd34ef56" * 5 + "aabb"   # 64 位十六进制
+    legacy = _docker_save_tar(tmp_path, "legacy.tar",
+                              config_name="%s.json" % hex_id)
+    assert peek_tar(legacy).image_id == "sha256:" + hex_id
+    oci = _docker_save_tar(tmp_path, "oci.tar",
+                           config_name="blobs/sha256/%s" % hex_id.upper())
+    assert peek_tar(oci).image_id == "sha256:" + hex_id  # 大写哈希归一化
+
+
+def test_same_image_id_variants():
+    from ucmobs.core.docker import same_image_id, short_image_id
+    full = "sha256:" + "ab12cd34ef56" * 4 + "aabb"
+    assert same_image_id(full, full)
+    assert same_image_id(full, full[len("sha256:"):])          # 无前缀
+    assert same_image_id(full, "ab12cd34ef56")                 # 短 ID 截断
+    assert same_image_id("AB12CD34EF56", full)                 # 大小写
+    assert not same_image_id(full, "sha256:" + "ff" * 32)
+    assert not same_image_id(None, full)
+    assert not same_image_id("", full)
+    assert not same_image_id("abc", "abd")                     # 短且不同
+    assert short_image_id(full) == "ab12cd34ef56"
+    assert short_image_id(None) == "未知"
 
 
 def test_peek_tar_rejects_non_tar(tmp_path):
@@ -312,7 +418,7 @@ def test_peek_tar_tolerates_tar_without_manifest(tmp_path):
         data = b"\0" * 512
         info.size = len(data)
         tar.addfile(info, io.BytesIO(data))
-    assert peek_tar(str(path)) == (None, None)
+    assert peek_tar(str(path)) == (None, None, None)
 
 
 def test_normalize_arch_variants():
@@ -349,6 +455,114 @@ def test_load_tar_diffid_error_passed_through(tmp_path):
     assert "docker load 失败" in str(excinfo.value)
 
 
+# ------------------------------------------------------------ 已部署服务探测
+
+
+def test_find_deployments_from_container_labels():
+    """compose 容器 + working_dir 标签定位部署目录与容器状态.
+
+    ps 命令带 --filter label=com.docker.compose.project: 非 compose 容器
+    (如手动 docker run 的 nginx) 不会出现在输出里, 这里只模拟 compose 容器.
+    """
+    handlers = {
+        "docker ps -a": FakeExec(out=(
+            "prometheus_server|prom/prometheus:v3.13.0|Up 2 hours\n"
+            "grafana_server|grafana/grafana:11.6.0|Up 2 hours\n")),
+        "docker inspect": FakeExec(out=(
+            "map[com.docker.compose.project:ucm-observability "
+            "com.docker.compose.project.working_dir:/data/ucm-observability]\n")),
+    }
+    docker, client = make_docker(handlers=handlers)
+    items = docker.find_deployments()
+    assert len(items) == 1
+    item = items[0]
+    assert item["dir"] == "/data/ucm-observability"
+    assert set(item["services"]) == {"prometheus_server", "grafana_server"}
+    assert item["services"]["grafana_server"]["image"] == "grafana/grafana:11.6.0"
+    assert item["services"]["prometheus_server"]["status"] == "Up 2 hours"
+    # 每个 compose 容器各 inspect 一次取 working_dir
+    assert sum(1 for c in client.commands if c.startswith("docker inspect")) == 2
+
+
+def test_find_deployments_custom_container_names():
+    """容器名自定义 (同机多套栈): 凭标记文件识别, 不依赖容器名."""
+    import json as _json
+    marker = {"schema": "ucmobs-deploy/1", "deployed_at": "2026-12-11 09:00:00",
+              "containers": {"prometheus": "ucmobs2-prometheus",
+                             "grafana": "ucmobs2-grafana"}}
+    handlers = {
+        "docker ps -a": FakeExec(out=(
+            "ucmobs2-prometheus|prom/prometheus:v3.13.0|Up 2 hours\n"
+            "ucmobs2-grafana|grafana/grafana:11.6.0|Up 2 hours\n")),
+        "docker inspect": FakeExec(out=(
+            "map[com.docker.compose.project.working_dir:/data/stack2]\n")),
+        "cat /data/stack2/.ucmobs-deploy.json": FakeExec(out=_json.dumps(marker)),
+    }
+    docker, _ = make_docker(handlers=handlers)
+    items = docker.find_deployments()
+    assert len(items) == 1
+    assert items[0]["dir"] == "/data/stack2"
+    assert items[0]["marker"] == marker
+    assert set(items[0]["services"]) == {"ucmobs2-prometheus", "ucmobs2-grafana"}
+
+
+def test_find_deployments_foreign_compose_project_not_listed():
+    """别人的 compose 项目 (无标记文件, 容器名也非内置默认): 不列出."""
+    handlers = {
+        "docker ps -a": FakeExec(out=(
+            "my-app-web|nginx:latest|Up 2 hours\n"
+            "my-app-db|postgres:16|Up 2 hours\n")),
+        "docker inspect": FakeExec(out=(
+            "map[com.docker.compose.project.working_dir:/opt/my-app]\n")),
+        "cat /opt/my-app/.ucmobs-deploy.json": FakeExec(code=1),
+    }
+    docker, _ = make_docker(handlers=handlers)
+    assert docker.find_deployments() == []
+
+
+def test_find_deployments_marker_and_extra_dirs():
+    """标记文件补充部署信息; extra_dirs 探查目录残留 (无容器也列出)."""
+    import json as _json
+    marker = {"schema": "ucmobs-deploy/1", "deployed_at": "2026-12-10 10:00:00",
+              "images": {"prometheus": "prom/prometheus:v3.13.0"},
+              "ports": {"prometheus": 9090, "grafana": 3000},
+              "vllm_targets": ["10.0.1.9:8000"]}
+    handlers = {
+        "docker ps -a": FakeExec(out=""),   # 容器已被删
+        "cat /data/ucm-observability/.ucmobs-deploy.json":
+            FakeExec(out=_json.dumps(marker)),
+        "cat /root/ucm-observability/.ucmobs-deploy.json":
+            FakeExec(code=1, err="No such file or directory"),
+    }
+    docker, _ = make_docker(handlers=handlers)
+    items = docker.find_deployments(
+        extra_dirs=["/data/ucm-observability", "/root/ucm-observability",
+                     "/data/ucm-observability/"])   # 尾斜杠与重复都应去重
+    dirs = [i["dir"] for i in items]
+    assert dirs == ["/data/ucm-observability"]   # 无容器无标记的目录不列出
+    assert items[0]["marker"] == marker
+    assert items[0]["services"] == {}
+
+
+def test_find_deployments_tolerates_docker_failure():
+    handlers = {"docker ps -a": FakeExec(code=1, err="Cannot connect to the Docker daemon")}
+    docker, _ = make_docker(handlers=handlers)
+    assert docker.find_deployments() == []
+
+
+def test_find_deployments_container_without_label_dir_unknown():
+    """容器缺 compose 标签 (手 docker run 起的): 列出但目录未知, 不可卸载."""
+    handlers = {
+        "docker ps -a": FakeExec(out="prometheus_server|prom/prometheus:latest|Restarting (139)\n"),
+        "docker inspect": FakeExec(out="map[]\n"),
+    }
+    docker, _ = make_docker(handlers=handlers)
+    items = docker.find_deployments()
+    assert len(items) == 1
+    assert items[0]["dir"] is None
+    assert "prometheus_server" in items[0]["services"]
+
+
 # ------------------------------------------------------------ compose
 
 
@@ -365,7 +579,7 @@ def test_compose_up_stream_output():
     result = docker.compose_up("/srv/ucm", on_line=lines.append)
     assert result.code == 0
     assert lines[0].startswith("[+]")
-    assert client.commands[0] == "cd /srv/ucm && docker compose up -d"
+    assert client.commands[0] == "cd /srv/ucm && docker compose up -d --force-recreate"
 
 
 def test_compose_ps():
@@ -392,13 +606,19 @@ def test_compose_v1_command_style():
     ])
     docker.ensure_compose()
     docker.compose_up("/srv/x")
-    assert client.commands[-1] == "cd /srv/x && docker-compose up -d"
+    assert client.commands[-1] == "cd /srv/x && docker-compose up -d --force-recreate"
 
 
 def test_compose_logs_command():
     docker, client = make_docker(handlers={"logs": FakeExec(out="(no logs)\n")})
     docker.compose_logs("/srv/ucm", tail=50)
     assert "logs --tail=50" in client.commands[0]
+
+
+def test_compose_logs_service_filter():
+    docker, client = make_docker(handlers={"logs": FakeExec(out="(grafana only)\n")})
+    docker.compose_logs("/srv/ucm", tail=80, service="grafana")
+    assert client.commands[0].endswith("logs --tail=80 grafana")
 
 
 # ------------------------------------------------------------ 目录
@@ -408,6 +628,30 @@ def test_make_dirs_failure_raises():
     docker, _ = make_docker(handlers={"mkdir -p": FakeExec(code=1, err="permission denied")})
     with pytest.raises(DockerError, match="创建远端目录失败"):
         docker.make_dirs("/root/no-perm")
+
+
+def test_grant_dir_write_chowns_to_container_user():
+    docker, client = make_docker()
+    docker.grant_dir_write("/root/obs/prom-data", "65534:65534")
+    assert client.commands[0] == "chown -R 65534:65534 /root/obs/prom-data"
+    assert not any(cmd.startswith("chmod") for cmd in client.commands)
+
+
+def test_grant_dir_write_falls_back_to_chmod_when_chown_denied():
+    docker, client = make_docker(
+        execs=[FakeExec(code=1, err="Operation not permitted")])
+    docker.grant_dir_write("/root/obs/grafana-data", "472:472")
+    assert client.commands[0] == "chown -R 472:472 /root/obs/grafana-data"
+    assert client.commands[1] == "chmod -R a+rwX /root/obs/grafana-data"
+
+
+def test_grant_dir_write_failure_raises():
+    docker, _ = make_docker(execs=[
+        FakeExec(code=1, err="Operation not permitted"),  # chown
+        FakeExec(code=1, err="Read-only file system"),     # chmod
+    ])
+    with pytest.raises(DockerError, match="无法放行容器写权限"):
+        docker.grant_dir_write("/root/obs/prom-data", "65534:65534")
 
 
 def test_remove_dir():
@@ -452,6 +696,31 @@ def test_disk_free_mb_handles_multiline_and_garbage():
     assert docker.disk_free_mb("/data") == -1
 
 
+def test_filesystem_type_direct():
+    docker, client = make_docker(handlers={"stat -f": FakeExec(out="ext4\n")})
+    assert docker.filesystem_type("/root/ucm-observability") == "ext4"
+    assert "stat -f -c %T" in client.commands[0]
+
+
+def test_filesystem_type_falls_back_to_existing_ancestor():
+    """目录尚未创建时逐级回退: /data/obs 失败 -> /data 应答 nfs4."""
+    docker, client = make_docker(execs=[
+        FakeExec(code=1, err="stat: cannot statx '/data/obs': No such file"),
+        FakeExec(out="nfs4\n"),
+    ])
+    assert docker.filesystem_type("/data/obs") == "nfs4"
+    assert [c.split("stat -f -c %T ")[-1] for c in client.commands] == [
+        "/data/obs", "/data"]
+
+
+def test_filesystem_type_unavailable_returns_empty():
+    """非 GNU stat (BusyBox): 全部失败 -> 空串, 由上层跳过检查."""
+    docker, client = make_docker(handlers={"stat -f": FakeExec(code=1)})
+    assert docker.filesystem_type("/data/x") == ""
+    # /data/x -> /data -> / 三级都试过
+    assert len(client.commands) == 3
+
+
 # ------------------------------------------------------------ 端口
 
 
@@ -493,6 +762,30 @@ def test_port_conflicts_ignores_own_containers():
         "docker ps": FakeExec(out="0.0.0.0:9090->9090/tcp\n"),
     })
     assert docker.port_conflicts([9090, 3000, 8000]) == [3000]
+
+
+def test_port_conflicts_own_dir_only_exempts_own_containers():
+    """own_dir 收窄豁免: 别的目录容器占的端口算冲突, 自己目录的豁免.
+
+    (现场 bug: 同机部署第二套监控栈, 第一套容器占的 9090/3000 被"docker
+    端口豁免"放行, 直到 compose up 才报 port is already allocated.)
+    """
+    docker, _ = make_docker(handlers={
+        "ss -ltn": FakeExec(out=(
+            "LISTEN 0 128 0.0.0.0:9090 0.0.0.0:*\n"
+            "LISTEN 0 128 0.0.0.0:3000 0.0.0.0:*\n")),
+        # own_dir 过滤版命令: 只有自己目录 (/data/stack2) 的容器发布 3000
+        "label=com.docker.compose.project.working_dir=/data/stack2": FakeExec(
+            out="0.0.0.0:3000->3000/tcp\n"),
+    })
+    # 9090 属另一套栈 (第一套) -> 冲突; 3000 是自己目录容器 -> 豁免
+    assert docker.port_conflicts([9090, 3000], own_dir="/data/stack2") == [9090]
+    # 不带 own_dir: 全部 docker 容器端口豁免 (兼容旧行为)
+    docker2, _ = make_docker(handlers={
+        "ss -ltn": FakeExec(out="LISTEN 0 128 0.0.0.0:9090 0.0.0.0:*\n"),
+        "docker ps": FakeExec(out="0.0.0.0:9090->9090/tcp\n"),
+    })
+    assert docker2.port_conflicts([9090]) == []
 
 
 def test_port_conflicts_none_when_free():
