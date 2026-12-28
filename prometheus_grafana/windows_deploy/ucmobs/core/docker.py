@@ -535,6 +535,38 @@ class DockerOps:
             sub += " " + shlex.quote(service)
         return self.host.run(self._in_dir(remote_dir, sub), timeout=120)
 
+    def compose_restart(self, remote_dir: str, service: str,
+                        on_line: Optional[Callable[[str], None]] = None) -> CommandResult:
+        """重启单个 compose 服务 (按服务名, 与容器名无关).
+
+        通用单服务重启入口; 注意单文件 bind mount 的配置变更只在容器
+        重建时重新挂载, 增量更新应用新 prometheus.yml 请用
+        compose_recreate_service。
+        """
+        self.log("执行 %s restart %s ..." % (self.compose_cmd, service))
+        return self.host.run_stream(
+            self._in_dir(remote_dir, "restart %s" % shlex.quote(service)),
+            timeout=300, on_line=on_line,
+        )
+
+    def compose_recreate_service(self, remote_dir: str, service: str,
+                                 on_line: Optional[Callable[[str], None]] = None) -> CommandResult:
+        """强制重建单个 compose 服务 (不动其它服务).
+
+        prometheus.yml 是单文件 bind mount: 容器创建时绑定的是旧 inode, 仅
+        `compose restart` 不会重新解析挂载, 可能继续读到旧配置/截断内容。
+        增量更新写入新采集目标后必须重建容器 (--force-recreate) 重新挂载;
+        --no-deps 保证只重建目标服务, Grafana 不受影响。数据卷为宿主机
+        bind mount, 重建不会丢历史数据。
+        """
+        self.log("执行 %s up -d --force-recreate --no-deps %s ..."
+                 % (self.compose_cmd, service))
+        return self.host.run_stream(
+            self._in_dir(remote_dir, "up -d --force-recreate --no-deps %s"
+                         % shlex.quote(service)),
+            timeout=300, on_line=on_line,
+        )
+
     @staticmethod
     def all_containers_up(ps_text: str) -> bool:
         rows = [line for line in (ps_text or "").splitlines() if line.strip()]

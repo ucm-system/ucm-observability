@@ -781,7 +781,19 @@ def test_image_mode_switch_toggles_frames(app):
 
 
 def test_image_mode_layout_entries_fill_rows(app):
-    """排版回归: 输入框独占整行不被同行按钮挤压, 摘要/链接各自换行."""
+    """排版回归: 输入框占满输入列, 摘要/链接各自换行, 三种模式互不挤压."""
+    # 联网模式: 镜像名输入框撑满输入列, 两个服务行的输入区左右对齐
+    _flush(app)
+    for svc in ("prometheus", "grafana"):
+        frame = app.frm_img_online[svc]
+        entries = [w for w in frame.winfo_children()
+                   if w.winfo_class() == "TEntry"]
+        assert len(entries) == 1
+        assert entries[0].winfo_x() == 0
+        assert entries[0].winfo_width() >= frame.winfo_width() - 4
+    assert (app.frm_img_online["prometheus"].winfo_x()
+            == app.frm_img_online["grafana"].winfo_x())
+
     # 离线模式: 路径输入框父容器就是离线区 (不嵌在按钮子行里) => 独占整行
     app.var_image_mode.set("offline")
     app._apply_image_mode()
@@ -799,7 +811,7 @@ def test_image_mode_layout_entries_fill_rows(app):
         assert hint.master in off.winfo_children()      # 在离线区的第二行
         assert hint.master.winfo_y() > entry.winfo_height()  # 位于路径框之下
 
-    # 执行机模式: 镜像名输入框独占整行 (标签+按钮在上一行)
+    # 执行机模式: 镜像名输入框与 "选择执行机镜像…" 按钮同行, 输入框吃掉剩余宽度
     app.var_image_mode.set("host")
     app._apply_image_mode()
     _flush(app)
@@ -807,9 +819,81 @@ def test_image_mode_layout_entries_fill_rows(app):
         host = app.frm_img_host[svc]
         entries = [w for w in host.winfo_children()
                    if w.winfo_class() == "TEntry"]
-        assert len(entries) == 1
-        assert entries[0].winfo_y() > 0          # 在标签+按钮行之下
-        assert entries[0].winfo_width() >= host.winfo_width() - 4
+        buttons = [w for w in host.winfo_children()
+                   if w.winfo_class() == "TButton"]
+        assert len(entries) == 1 and len(buttons) == 1
+        # 同一行: 输入框在按钮左侧, 垂直区间重叠 (按钮撑满行高, 输入框居中)
+        assert entries[0].winfo_x() + entries[0].winfo_width() <= (
+            buttons[0].winfo_x() + 4)
+        assert entries[0].winfo_y() < buttons[0].winfo_height()
+        assert entries[0].winfo_x() == 0          # 输入框在最左
+        assert entries[0].winfo_width() >= (
+            host.winfo_width() - buttons[0].winfo_width() - 12)
+
+
+def test_image_rows_have_persistent_service_labels(app):
+    """回归: 服务名标签常驻标签列, 离线模式也能分清哪个框填哪个服务的镜像包."""
+    for svc, name in (("prometheus", "Prometheus"), ("grafana", "Grafana")):
+        label = app.lbl_img[svc]
+        # 离线模式: 标签可见且文案是 "镜像包"
+        app.var_image_mode.set("offline")
+        app._apply_image_mode()
+        _flush(app)
+        assert label["text"] == "%s 镜像包:" % name
+        assert label.winfo_ismapped()
+        # 联网/执行机模式: 标签可见且文案是 "镜像"
+        for mode in ("online", "host"):
+            app.var_image_mode.set(mode)
+            app._apply_image_mode()
+            _flush(app)
+            assert label["text"] == "%s 镜像:" % name
+            assert label.winfo_ismapped()
+
+
+def test_container_name_inputs_labeled_per_service(app):
+    """回归: 容器名两个输入框各挂服务名标签, 不再是两个无名空框."""
+    frame = app.frm_container_inputs
+    labels = [w for w in frame.winfo_children() if w.winfo_class() == "TLabel"]
+    entries = [w for w in frame.winfo_children()
+               if w.winfo_class() == "TEntry"]
+    assert [l["text"] for l in labels] == ["Prometheus:", "Grafana:"]
+    assert len(entries) == 2
+    _flush(app)
+    prom_label, graf_label = labels
+    prom_entry, graf_entry = entries
+    # 标签紧贴在对应输入框左侧, 两个服务互不混淆
+    assert prom_label.winfo_x() < prom_entry.winfo_x() <= graf_label.winfo_x()
+    assert graf_label.winfo_x() < graf_entry.winfo_x()
+    # 输入框与对应变量绑定正确
+    prom_entry.insert(0, "ucm-prom")
+    graf_entry.insert(0, "ucm-graf")
+    assert app.var_container_prom.get() == "ucm-prom"
+    assert app.var_container_graf.get() == "ucm-graf"
+
+
+def test_config_inputs_share_one_input_column(app):
+    """排版回归: 服务镜像/镜像包/容器名/部署目录输入框共用同一列起点."""
+    _flush(app)
+    img_frame = app.frm_img_online["prometheus"]
+    img_x = img_frame.winfo_rootx()
+    # 联网模式: 镜像输入框与容器名/部署目录输入框同一列起点
+    assert app.frm_container_inputs.winfo_rootx() == img_x
+    assert app.ent_deploy_dir.winfo_rootx() == img_x
+    # 两个服务行的标签列起点一致 (输入框随之对齐)
+    assert (app.lbl_img["prometheus"].winfo_x()
+            == app.lbl_img["grafana"].winfo_x())
+
+    # 切换模式后输入框仍在同一列起点 (不随模式左右跳动)
+    app.var_image_mode.set("offline")
+    app._apply_image_mode()
+    _flush(app)
+    assert app.ent_tar["prometheus"].winfo_rootx() == img_x
+    app.var_image_mode.set("host")
+    app._apply_image_mode()
+    _flush(app)
+    host_entry = [w for w in app.frm_img_host["prometheus"].winfo_children()
+                  if w.winfo_class() == "TEntry"][0]
+    assert host_entry.winfo_rootx() == img_x
 
 
 def test_left_column_content_fits_viewport(app):
@@ -1396,6 +1480,124 @@ def test_view_deployments_use_dir_fills_input(app, monkeypatch, no_dialogs):
     assert app.var_deploy_dir.get() == "/data/ucm-observability"
 
 
+# ------------------------------------------------------------ 增量更新
+
+
+def test_update_button_flow(app, monkeypatch, tmp_path, no_dialogs):
+    """增量更新: 确认弹窗 (显示追加内容) -> 后台执行 -> 状态栏/打开按钮/busy 复位."""
+    monkeypatch.setattr(app_mod.threading, "Thread", _SyncThread)
+    monkeypatch.setattr(app_mod, "paramiko", object())
+    monkeypatch.setattr(app_mod, "yaml", object())
+    confirmed = []
+    monkeypatch.setattr(app_mod.messagebox, "askyesno",
+                        lambda title, message: confirmed.append((title, message)) or True)
+    notified = []
+    monkeypatch.setattr(app, "notify",
+                        lambda title, message, level="info": notified.append((title, message)))
+
+    dashboard = tmp_path / "extra.json"
+    dashboard.write_text(json.dumps({
+        "title": "新面板", "uid": "extra-1",
+        "panels": [{"id": 1, "type": "timeseries", "title": "qps"}]}),
+        encoding="utf-8")
+    app._add_dashboard(str(dashboard))
+
+    marker = {"schema": "ucmobs-deploy/1", "deployed_at": "2026-12-01 10:00:00",
+              "ports": {"prometheus": 19090, "grafana": 13000},
+              "vllm_targets": ["10.0.1.9:8000"]}
+    remote, client = _fake_remote({
+        "echo $HOME": FakeExec(out="/root\n"),
+        "cat /data/obs/docker-compose.yaml": FakeExec(out="services: {}\n"),
+        "cat /data/obs/prometheus.yml": FakeExec(out=(
+            "scrape_configs:\n"
+            "- job_name: vllm\n"
+            "  static_configs:\n"
+            "  - targets:\n"
+            "    - 10.0.1.9:8000\n")),
+        "cat /data/obs/.ucmobs-deploy.json": FakeExec(out=json.dumps(marker)),
+        "docker compose version": FakeExec(out="Docker Compose version v2.29\n"),
+        "up -d --force-recreate --no-deps prometheus": FakeExec(
+            out="Container prometheus_server  Recreated\n"),
+    })
+    app.remote = remote
+    app.var_host.set("10.0.0.5")
+    app.var_user.set("root")
+    app.var_password.set("pw")
+    app.var_deploy_dir.set("/data/obs")
+    app._set_targets(["10.0.3.9:8000"])
+
+    app._on_update()
+    _flush(app)
+
+    # 确认弹窗显示追加目标与部署目录
+    assert confirmed and confirmed[0][0] == "确认增量更新"
+    assert "10.0.3.9:8000" in confirmed[0][1]
+    assert "/data/obs" in confirmed[0][1]
+    # 执行了: 合并后的 prometheus.yml 上传、面板上传、仅重建 prometheus
+    assert "/data/obs/prometheus.yml" in client.sftp.files
+    assert "/data/obs/dashboards/extra.json" in client.sftp.files
+    assert any("up -d --force-recreate --no-deps prometheus" in c
+               for c in client.commands)
+    assert not any(" restart prometheus" in c for c in client.commands)
+    # 完成态: 状态栏 + 通知 + 打开按钮 + busy 复位
+    assert app.var_status.get() == "增量更新完成"
+    assert notified and notified[0][0] == "增量更新完成"
+    assert str(app.btn_open["state"]) == "normal"
+    assert app.busy is False
+
+
+def test_update_requires_target_or_dashboard(app, monkeypatch, no_dialogs):
+    """既无追加目标也无面板: 拦截且不启动后台线程."""
+    errors = []
+    monkeypatch.setattr(app_mod.messagebox, "showerror",
+                        lambda title, msg: errors.append((title, msg)))
+    started = []
+    monkeypatch.setattr(app_mod.threading, "Thread",
+                        lambda target=None, args=(), daemon=None:
+                        started.append(target) or _SyncThread(target, args))
+    app.var_host.set("10.0.0.5")
+    app.var_user.set("root")
+    app.var_deploy_dir.set("/data/obs")
+    # 清掉预填的默认目标行 (fresh 界面带 host.docker.internal:8000 示例值)
+    for record in list(app.target_rows):
+        record["frame"].destroy()
+    app.target_rows = []
+
+    app._on_update()
+    assert errors and errors[0][0] == "没有可更新的内容"
+    assert started == []
+
+
+def test_update_failure_notifies_error(app, monkeypatch, no_dialogs):
+    """目录不是已部署的监控栈: 失败通知 + 状态栏, busy 复位."""
+    monkeypatch.setattr(app_mod.threading, "Thread", _SyncThread)
+    monkeypatch.setattr(app_mod, "paramiko", object())
+    monkeypatch.setattr(app_mod, "yaml", object())
+    monkeypatch.setattr(app_mod.messagebox, "askyesno", lambda *a, **k: True)
+    notified = []
+    monkeypatch.setattr(app, "notify",
+                        lambda title, message, level="info": notified.append((title, message, level)))
+
+    remote, _client = _fake_remote({
+        "echo $HOME": FakeExec(out="/root\n"),
+        "cat /data/obs/docker-compose.yaml": FakeExec(code=1, err="No such file"),
+    })
+    app.remote = remote
+    app.var_host.set("10.0.0.5")
+    app.var_user.set("root")
+    app.var_password.set("pw")
+    app.var_deploy_dir.set("/data/obs")
+    app._set_targets(["10.0.3.9:8000"])
+
+    app._on_update()
+    _flush(app)
+
+    assert notified and notified[0][0] == "增量更新失败"
+    assert "不是已部署的监控栈" in notified[0][1]
+    assert app.var_status.get() == "增量更新失败"
+    assert app.busy is False
+
+
 def test_host_mode_deploy_requires_image_names(app, monkeypatch, no_dialogs):
     errors = []
     monkeypatch.setattr(app_mod.messagebox, "showerror",
@@ -1422,6 +1624,10 @@ def test_tar_download_links_visible_and_clickable(monkeypatch, app):
     assert len(texts) == 2
     assert all(text.startswith("https://") for text in texts)
     assert any("Prometheus" not in text for text in texts)  # 链接文本本身不含服务名
+    assert app_mod.IMAGE_DOWNLOAD_URLS == {
+        "grafana": "https://github.com/ucm-system/grafana-prom-images",
+        "prometheus": "https://github.com/ucm-system/grafana-prom-images",
+    }
 
     app.var_image_mode.set("offline")
     app._apply_image_mode()
