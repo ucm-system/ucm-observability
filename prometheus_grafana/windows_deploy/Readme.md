@@ -93,8 +93,8 @@ python -m PyInstaller --noconfirm --onefile --windowed --name UCMObsDeploy ^
    (默认账号密码 admin / admin)
 
 离线镜像包下载地址 (执行机无法联网时使用):
-- Grafana: https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Grafana
-- Prometheus: https://modelscope.cn/datasets/keriko/UCM_tools/tree/master/metrics/Prometheus
+- Grafana: https://github.com/ucm-system/grafana-prom-images
+- Prometheus: https://github.com/ucm-system/grafana-prom-images
 
 详细说明 (离线镜像包、端口冲突、卸载、常见问题) 见 `docs/user-guide.md`。
 

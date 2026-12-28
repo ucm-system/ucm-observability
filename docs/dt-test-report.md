@@ -3,7 +3,7 @@
 - 测试日期: 2026-12-11
 - 分支/提交: `feat/grafana-auto-deploy` (见提交历史)
 - 测试环境: Windows 11 / Python 3.11.13 / pytest 9.x (paramiko, PyYAML 已安装)
-- 结论: **305 个用例全部通过 (305 passed)**, 覆盖 6 个测试模块, 无跳过 (有显示环境)
+- 结论: **307 个用例全部通过 (307 passed)**, 覆盖 6 个测试模块, 无跳过 (有显示环境)
 
 ## 1. 测试对象
 
@@ -31,12 +31,12 @@
 | 测试文件 | 用例数 | 结果 |
 |----------|-------:|------|
 | `tests/test_remote.py` | 27 | 全部通过 |
-| `tests/test_docker.py` | 84 | 全部通过 |
+| `tests/test_docker.py` | 86 | 全部通过 |
 | `tests/test_dashboards.py` | 22 | 全部通过 |
 | `tests/test_deploy.py` | 91 | 全部通过 |
 | `tests/test_resources.py` | 6 | 全部通过 |
 | `tests/test_ui_smoke.py` | 75 | 全部通过 |
-| **合计** | **305** | **305 passed** |
+| **合计** | **307** | **307 passed** |
 
 复现命令 (仓库根目录):
 
@@ -57,7 +57,7 @@ CI 同样用例矩阵在 `windows-latest` 与 `ubuntu-latest`(xvfb) 上执行 (`
 - 镜像: 存在性/ID 查询、**实际架构 `image_arch` (inspect 输出解析/归一化/失败返回 None)**、**本地镜像列表 `list_images` (排序/过滤 `<none>` 悬空镜像/失败 raise)**、**用途识别 `image_kind` (entrypoint/cmd 关键字 → prometheus/grafana/unknown; 同时含两关键字/仅自建命令 → unknown; inspect 失败 → None)**、tag 归一化 (`grafana/grafana` → `:latest`)、pull 流式输出、**pull 超时转友好失败 (网络不可达提示)、on_idle/interval 透传**、离线 tar 上传+load (**成功路径不执行 sha256sum 命令** — 镜像包可能更新, 不做 sha 一致性校验)、包内镜像名与所需不一致时按 ID 重打标签、**包内 tag 与目标名不同时用包内名 — 不因目标名在执行机上已存在而沿用旧镜像 (load_tar 判定顺序回归)**;
 - **镜像包元信息: `peek_tar` 读 manifest/config (镜像名+架构+镜像 ID, 非 tar 拒绝、无 manifest 容忍、镜像 ID 从 Config 字段名提取 — 老格式 `<hex>.json` / OCI `blobs/sha256/<hex>`, 大小写归一)**、`normalize_arch` 归一化、**`same_image_id`/`short_image_id` (sha256: 前缀/短 ID 截断/大小写容忍, 空/过短不可判)**、diffID 报错原始透传 (不翻译, docker 报错全文可见)**;
 - **已部署服务探测: `find_deployments` 只查 compose 容器 (`--filter label=com.docker.compose.project`, 手动 docker run 的容器天然排除)、working_dir 标签定位目录与状态、**判定"本工具部署": 有标记文件 (容器名可自定义) 或容器名为内置默认 (旧版部署)、他人 compose 项目 (两者皆无) 不列出**、extra_dirs 残留目录 (尾斜杠/重复去重、无容器无标记的目录不列出)、docker 不可用容忍 (返回空)、容器缺标签 → 目录未知条目**;
-- compose: up/ps/down/logs 流式, `ps` 状态解析 (Up/Exited/Restarting); **`compose_restart` 按服务名重启单个服务 (`cd <dir> && docker compose restart <svc>`, 与容器名无关 — 增量更新应用新采集目标用; 独立版 docker-compose 拼命令)**;
+- compose: up/ps/down/logs 流式, `ps` 状态解析 (Up/Exited/Restarting); `compose_restart` 按服务名重启单个服务 (与容器名无关); **`compose_recreate_service` 强制重建单个服务 (`up -d --force-recreate --no-deps <svc>`, 不重建其它服务 — 增量更新应用新采集目标、重新挂载单文件 prometheus.yml 用; 独立版 docker-compose 拼命令)**;
 - 目录创建/删除, `$HOME` 解析;
 - 磁盘: `disk_free_mb` 解析 `df -Pm` 输出 (多行取末行、乱码/空输出返回 -1);
 - 端口: `ss`/`netstat` 双探测、docker 已发布端口豁免 (**`own_dir` 收窄: 只豁免本部署目录容器的端口, 其它容器 (含同机另一套监控栈) 占用算冲突 — 现场第二套栈放行到 compose up 才报 port already allocated 的回归**; 不带 own_dir 保持旧行为)、冲突列表;
@@ -79,7 +79,7 @@ CI 同样用例矩阵在 `windows-latest` 与 `ubuntu-latest`(xvfb) 上执行 (`
 - **镜像包预检: 非 tar 坏包上传前失败 (无 SFTP 上传记录)、架构不匹配 (arm64 包 vs x86_64 机) 弹窗确认 (拒绝终止/同意继续完成导入)**;
 - 取消: 开始前取消标记 cancelled、**拉取中取消 (首条 pull 输出即中断, 不等命令结束)**;
 - 卸载: 停止+删数据 / 目录不存在幂等 / down 失败跳过清理 / 保留数据;
-- **增量更新 (`UpdateFlow`, 5 步): happy path 读回现有目标合并 (job 名延续 vllm/vllm-2, 保序去重) + 面板上传 dashboards/ + 按服务名重启 prometheus + 标记文件刷新 (vllm_targets/updated_at, 其余部署信息保留) + 结果 URL 用部署记录端口 (不采信界面输入框); 全部目标已存在 → 不重写 prometheus.yml/不重启, 标记仍刷新; 只加面板 → 不动 prometheus; 目录无部署 → check 步明确报 "不是已部署的监控栈" 且后续步骤 skip; 旧部署无标记文件 → 从远端 compose 补建 (镜像/容器名/端口, 容器名非默认亦可); 既无目标也无面板 / 目标格式非法 → 校验失败不连 SSH; 开始前取消 → cancelled 语义与步骤 skip**;
+- **增量更新 (`UpdateFlow`, 5 步): happy path 读回现有目标合并 (job 名延续 vllm/vllm-2, 保序去重) + 面板上传 dashboards/ + 仅强制重建 prometheus (不重启且不动 Grafana) + 标记文件刷新 (vllm_targets/updated_at, 其余部署信息保留) + 结果 URL 用部署记录端口 (不采信界面输入框); 全部目标已存在 → 不重写 prometheus.yml, 但仍强制重建 prometheus 重新加载 (修复旧版仅 restart 导致配置已写入但未生效); 只加面板 → 不动 prometheus; 目录无部署 → check 步明确报 "不是已部署的监控栈" 且后续步骤 skip; 旧部署无标记文件 → 从远端 compose 补建 (镜像/容器名/端口, 容器名非默认亦可); 既无目标也无面板 / 目标格式非法 → 校验失败不连 SSH; 开始前取消 → cancelled 语义与步骤 skip**;
 - `parse_targets`/`normalize_target`: 基本格式/URL 前缀与路径剥离/IPv6/空白容忍/非法输入;
 - `resolve_deploy_dir`: `~`/相对/绝对/尾斜杠/空串各写法; `format_free_mb` MB/GB 换算。
 
@@ -97,4 +97,4 @@ CI 同样用例矩阵在 `windows-latest` 与 `ubuntu-latest`(xvfb) 上执行 (`
 
 ## 6. 结论
 
-6 个模块 305 个 DT 用例全部通过; 核心部署逻辑 (远程执行、docker 操作、面板处理、8 步流水线、失败与取消路径、磁盘空间防护与数据保留上限、**联网/离线/执行机镜像模式与同名镜像 ID 比对、pull 可见性与取消中断、离线包预检与架构比对、远端目录浏览选择部署目录、已部署服务探测/查看/卸载、同机多套栈支持 (容器名可配置+端口豁免收窄+探测凭标记识别)、增量更新 (追加 vLLM 采集目标与面板, 不重建容器: 读回合并/面板自动加载/按服务名重启 Prometheus/标记补建与刷新)、部署配置区表单式排版 (服务名标签常驻不随模式消失、容器名输入框分服务标注、三种模式输入列对齐)**) 均有确定性自动化覆盖, 满足合入与发布要求。
+6 个模块 307 个 DT 用例全部通过; 核心部署逻辑 (远程执行、docker 操作、面板处理、8 步流水线、失败与取消路径、磁盘空间防护与数据保留上限、**联网/离线/执行机镜像模式与同名镜像 ID 比对、pull 可见性与取消中断、离线包预检与架构比对、远端目录浏览选择部署目录、已部署服务探测/查看/卸载、同机多套栈支持 (容器名可配置+端口豁免收窄+探测凭标记识别)、增量更新 (追加 vLLM 采集目标与面板, 仅强制重建 Prometheus: 读回合并/面板自动加载/重新挂载单文件 prometheus.yml/标记补建与刷新)、部署配置区表单式排版 (服务名标签常驻不随模式消失、容器名输入框分服务标注、三种模式输入列对齐)**) 均有确定性自动化覆盖, 满足合入与发布要求。
