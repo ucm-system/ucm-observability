@@ -10,6 +10,8 @@
 
 先在执行机安装 Docker Engine 与 Docker Compose；工具会自动探测 `docker compose`（插件）或独立 `docker-compose`。
 
+如果执行机没有 Docker、只有 containerd，GUI 一键部署暂不可用，请改用 [containerd 手动部署](containerd.md)。
+
 ## 端口被占用
 
 - 默认使用 `9090` / `3000`；可在界面的 **端口** 输入框修改
