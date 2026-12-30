@@ -1,6 +1,6 @@
 # UCM Observability 一键部署工具 — 用户使用手册
 
-> 推荐阅读：[在线图文用户指南](https://ucm-observability.readthedocs.io/) —— 每一步操作都配有截图和简明说明。本文是仓库内的详细文本版。
+> 推荐阅读：[在线图文用户指南](https://ucm-system.github.io/ucm-observability/) —— 每一步操作都配有截图和简明说明。本文是仓库内的详细文本版。
 
 本工具是一个 Windows 图形界面程序, 用于把 **Prometheus + Grafana** 监控栈一键部署到远程执行机 (Linux 服务器), 并自动导入 vLLM 监控面板。
 
