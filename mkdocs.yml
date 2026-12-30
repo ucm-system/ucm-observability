@@ -1,0 +1,55 @@
+site_name: UCM Observability 用户指南
+site_description: UCM Observability 一键部署工具用户指南：每一步操作的截图与简明说明
+site_url: https://ucm-observability.readthedocs.io/
+repo_url: https://github.com/ucm-system/ucm-observability
+repo_name: ucm-system/ucm-observability
+edit_uri: edit/main/guide/
+docs_dir: guide
+copyright: UCM System
+
+theme:
+  name: material
+  language: zh
+  font: false
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: teal
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: 切换到深色模式
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: teal
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: 切换到浅色模式
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - pymdownx.details
+  - pymdownx.superfences
+
+extra_css:
+  - stylesheets/extra.css
+
+nav:
+  - 首页: index.md
+  - 快速开始: quickstart.md
+  - 配置说明: configuration.md
+  - 增量更新: incremental-update.md
+  - 查看与卸载: manage.md
+  - 常见问题: faq.md
