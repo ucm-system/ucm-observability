@@ -2,6 +2,29 @@
 
 本页说明部署界面中的各项配置。所有截图均为示例值。
 
+## 容器运行时：Docker / containerd {#containerd}
+
+执行机可以使用 Docker，也可以使用 containerd + `nerdctl`。连接或部署时工具会自动选择，不需要手动切换：
+
+- Docker 可用：优先使用 Docker
+- Docker 不可用（未安装或 daemon 无法连接），但 `nerdctl` 可用：自动切换到 containerd/nerdctl
+- 两者都不可用：提示安装运行时
+
+同一个界面的部署、三种镜像获取方式、健康检查、增量更新、查看已部署和卸载都支持 containerd。联网、离线、已有镜像模式分别通过 `nerdctl pull`、`nerdctl load`、`nerdctl images` 完成；启动服务使用 `nerdctl compose up -d --force-recreate`。
+
+![containerd / nerdctl 自动检测](assets/screenshots/containerd-detected.png)
+
+执行机需要正在运行的 containerd，以及可用的 `nerdctl`（含 `nerdctl compose` 和 CNI 插件）。如果还没有 `nerdctl`，从 [nerdctl Releases](https://github.com/containerd/nerdctl/releases) 下载 `nerdctl-full-<版本>-linux-<架构>.tar.gz`，解压到 `/usr/local` 后确认：
+
+```bash
+sudo systemctl enable --now containerd
+sudo tar -C /usr/local -xzf nerdctl-full-*.tar.gz
+sudo nerdctl info
+sudo nerdctl compose version
+```
+
+`nerdctl info` 能显示 containerd 信息、`nerdctl compose version` 有版本输出即可回到 Windows 工具按正常步骤部署。如果 vLLM 和执行机在同一台机器，工具会自动把默认的 `host.docker.internal` 映射到宿主机。同时安装 Docker 和 nerdctl 时优先使用 Docker。
+
 ## 镜像获取方式 {#image-modes}
 
 ### 联网: 自动拉取镜像

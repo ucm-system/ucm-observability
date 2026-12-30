@@ -25,16 +25,15 @@
 | 端口 | 默认 `9090`（Prometheus）和 `3000`（Grafana）未被占用 |
 
 !!! tip "执行机没有 Docker？"
-    如果执行机只有 containerd，安装 nerdctl 即可：工具会自动检测并切换到 containerd/nerdctl，继续一键部署。见 [containerd 部署（无 Docker）](containerd.md)。
+    如果执行机只有 containerd，安装 nerdctl 即可：工具会自动检测并切换到 containerd/nerdctl，继续一键部署。见 [配置说明中的 containerd 说明](configuration.md#containerd)。
 
 ## 阅读顺序
 
 1. [快速开始](quickstart.md)：按界面步骤完成第一次部署
-2. [containerd 部署（无 Docker）](containerd.md)：执行机只有 containerd 时工具自动使用 nerdctl
-3. [配置说明](configuration.md)：三种镜像获取方式、部署目录、vLLM 地址说明
-4. [增量更新](incremental-update.md)：给已有监控栈追加服务或面板
-5. [查看与卸载](manage.md)：查找和清理已部署服务
-6. [常见问题](faq.md)：连接、端口、镜像和面板排障
+2. [配置说明](configuration.md)：容器运行时选择、三种镜像获取方式、部署目录、vLLM 地址说明
+3. [增量更新](incremental-update.md)：给已有监控栈追加服务或面板
+4. [查看与卸载](manage.md)：查找和清理已部署服务
+5. [常见问题](faq.md)：连接、端口、镜像和面板排障
 
 [:material-download: 下载最新版本](https://github.com/ucm-system/ucm-observability/releases){ .md-button .md-button--primary }
 [:material-source-repository: 查看源代码](https://github.com/ucm-system/ucm-observability){ .md-button }
