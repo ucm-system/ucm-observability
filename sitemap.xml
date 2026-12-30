@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+    <url>
+         <loc>https://ucm-system.github.io/ucm-observability/</loc>
+         <lastmod>2026-12-30</lastmod>
+    </url>
+    <url>
+         <loc>https://ucm-system.github.io/ucm-observability/configuration/</loc>
+         <lastmod>2026-12-30</lastmod>
+    </url>
+    <url>
+         <loc>https://ucm-system.github.io/ucm-observability/faq/</loc>
+         <lastmod>2026-12-30</lastmod>
+    </url>
+    <url>
+         <loc>https://ucm-system.github.io/ucm-observability/incremental-update/</loc>
+         <lastmod>2026-12-30</lastmod>
+    </url>
+    <url>
+         <loc>https://ucm-system.github.io/ucm-observability/manage/</loc>
+         <lastmod>2026-12-30</lastmod>
+    </url>
+    <url>
+         <loc>https://ucm-system.github.io/ucm-observability/quickstart/</loc>
+         <lastmod>2026-12-30</lastmod>
+    </url>
+</urlset>

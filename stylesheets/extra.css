@@ -1,0 +1,17 @@
+.md-typeset img {
+  border: 1px solid #d7dce2;
+  border-radius: 8px;
+  box-shadow: 0 2px 8px rgba(20, 40, 60, 0.08);
+  display: block;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.md-typeset table:not([class]) {
+  font-size: 0.75rem;
+}
+
+.md-typeset .admonition,
+.md-typeset details {
+  font-size: 0.8rem;
+}
