@@ -24,13 +24,17 @@
 | 磁盘 | 部署目录所在磁盘建议预留 **2GB 以上** |
 | 端口 | 默认 `9090`（Prometheus）和 `3000`（Grafana）未被占用 |
 
+!!! tip "执行机没有 Docker？"
+    如果执行机只有 containerd，可按 [containerd 手动部署](containerd.md) 使用 nerdctl compose 部署同一套监控面板。
+
 ## 阅读顺序
 
 1. [快速开始](quickstart.md)：按界面步骤完成第一次部署
-2. [配置说明](configuration.md)：三种镜像获取方式、部署目录、vLLM 地址说明
-3. [增量更新](incremental-update.md)：给已有监控栈追加服务或面板
-4. [查看与卸载](manage.md)：查找和清理已部署服务
-5. [常见问题](faq.md)：连接、端口、镜像和面板排障
+2. [containerd 部署（无 Docker）](containerd.md)：执行机只有 containerd 时手动部署
+3. [配置说明](configuration.md)：三种镜像获取方式、部署目录、vLLM 地址说明
+4. [增量更新](incremental-update.md)：给已有监控栈追加服务或面板
+5. [查看与卸载](manage.md)：查找和清理已部署服务
+6. [常见问题](faq.md)：连接、端口、镜像和面板排障
 
 [:material-download: 下载最新版本](https://github.com/ucm-system/ucm-observability/releases){ .md-button .md-button--primary }
 [:material-source-repository: 查看源代码](https://github.com/ucm-system/ucm-observability){ .md-button }

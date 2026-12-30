@@ -1,6 +1,6 @@
 # UCM Prometheus + Grafana 部署工具
 
-> **在线用户指南（带每步截图）**: [ucm-system.github.io/ucm-observability](https://ucm-system.github.io/ucm-observability/)
+> **在线用户指南（带每步截图）**: [点击阅读](https://ucm-system.github.io/ucm-observability/)
 >
 > 开发文档: [架构设计](docs/design.md) | [用户使用手册](docs/user-guide.md) | [DT 测试报告](docs/dt-test-report.md) | [构建指南](prometheus_grafana/windows_deploy/Readme.md)
 
@@ -10,8 +10,9 @@
     - [`docker compose`](https://docs.docker.com/compose/install/linux/#install-using-the-repository)
 - 已启动 vllm 推理服务
 - 部署 Prometheus + Grafana 服务需要的镜像 'Grafana/Prometheus:latest'，如果未找到，部署工具会尝试 `docker pull` 下载，也可以从以下地址下载并导入镜像至服务器:
-  - [Grafana 镜像下载](https://github.com/ucm-system/grafana-prom-images)
-  - [Prometheus 镜像下载](https://github.com/ucm-system/grafana-prom-images)
+- [Grafana 镜像下载](https://github.com/ucm-system/grafana-prom-images)
+- [Prometheus 镜像下载](https://github.com/ucm-system/grafana-prom-images)
+- 执行机没有 Docker、只有 containerd？见 [containerd 手动部署指南](https://ucm-system.github.io/ucm-observability/containerd/)
 
 
 ## 一键部署（for Windows PC）
@@ -65,6 +66,8 @@ docker compose up
 cd prometheus_grafana
 docker compose down
 ```
+
+执行机没有 Docker、只有 containerd 时，可改用 nerdctl compose 手动部署：见 [containerd 手动部署指南](https://ucm-system.github.io/ucm-observability/containerd/)。
 
 
 ## 开发与测试
