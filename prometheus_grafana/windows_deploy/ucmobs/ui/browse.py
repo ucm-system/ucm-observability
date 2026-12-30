@@ -14,7 +14,7 @@ import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
 from ..core.deploy import resolve_deploy_dir
-from ..core.docker import DockerOps
+from ..core.containerd import detect_container_runtime
 
 
 class RemoteDirBrowser(tk.Toplevel):
@@ -298,9 +298,9 @@ class HostImagePicker(tk.Toplevel):
             return
         self.var_status.set("正在校验镜像 %s ..." % image)
         try:
-            docker = DockerOps(self.remote)
-            kind = docker.image_kind(image)
-            arch = docker.image_arch(image)
+            runtime = detect_container_runtime(self.remote)
+            kind = runtime.image_kind(image)
+            arch = runtime.image_arch(image)
         except Exception as exc:  # noqa: BLE001 - 展示给用户
             self.var_status.set("镜像信息读取失败: %s" % exc)
             return
@@ -332,7 +332,7 @@ class HostImagePicker(tk.Toplevel):
 class DeploymentsDialog(tk.Toplevel):
     """执行机上已部署服务 (本工具部署) 的查看/卸载入口.
 
-    items 为 DockerOps.find_deployments 的结果 (dir/services/marker);
+    items 为容器运行时 find_deployments 的结果 (dir/services/marker);
     选择条目显示详情, 卸载/载入目录通过回调交回主窗口执行 (对话框关闭).
     """
 

@@ -4,9 +4,9 @@
 
 ## 镜像获取方式 {#image-modes}
 
-### 联网: 自动 docker pull
+### 联网: 自动拉取镜像
 
-默认方式。执行机可以访问镜像仓库时，工具会拉取 Prometheus 和 Grafana 镜像；已存在的镜像会跳过。可修改镜像名（建议使用固定版本 tag）和端口。
+默认方式。执行机可以访问镜像仓库时，工具会拉取 Prometheus 和 Grafana 镜像（Docker 用 `docker pull`，containerd 用 `nerdctl pull`）；已存在的镜像会跳过。可修改镜像名（建议使用固定版本 tag）和端口。
 
 ![联网模式](assets/screenshots/step-02-image-online.png)
 

@@ -1148,6 +1148,41 @@ def test_host_image_picker_worker_flow(app, monkeypatch):
     assert app.var_img_prom.get() == "prom/prometheus:v3.13.0"
 
 
+def test_host_image_picker_worker_uses_containerd_when_docker_missing(
+        app, monkeypatch):
+    """没有 docker 时, GUI 后台查询自动回退到 containerd/nerdctl."""
+    created = {}
+
+    class StubPicker:
+        def __init__(self, master, remote, svc, images, on_choose, **kw):
+            created["svc"] = svc
+            created["images"] = list(images)
+
+    monkeypatch.setattr(app_mod, "HostImagePicker", StubPicker)
+    monkeypatch.setattr(app_mod.threading, "Thread", _SyncThread)
+    monkeypatch.setattr(app_mod, "paramiko", object())
+    monkeypatch.setattr(app_mod, "yaml", object())
+
+    remote, client = _fake_remote({
+        "docker --version": FakeExec(code=127, err="command not found"),
+        "nerdctl --version": FakeExec(out="nerdctl version 2.1.0\n"),
+        "nerdctl images": FakeExec(out=(
+            "grafana/grafana:13.4.0\nprom/prometheus:v3.17.0\n")),
+    })
+    app.remote = remote
+    app.var_host.set("10.0.0.5")
+    app.var_user.set("root")
+
+    app._on_pick_host_image("prometheus")
+    _flush(app)
+
+    assert created["svc"] == "prometheus"
+    assert created["images"] == [
+        "grafana/grafana:13.4.0", "prom/prometheus:v3.17.0"]
+    assert any(command.startswith("nerdctl images")
+               for command in client.commands)
+
+
 def test_host_image_picker_requires_host_and_user(app, monkeypatch):
     errors = []
     monkeypatch.setattr(app_mod.messagebox, "showerror",

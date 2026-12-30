@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Docker 操作封装 (镜像检查 / 拉取 / 离线导入 / compose 编排 / 端口 / 健康检查).
+"""容器操作封装 (镜像检查 / 拉取 / 离线导入 / compose 编排 / 端口 / 健康检查).
+
+DockerOps 默认操作 Docker；NerdctlOps (containerd.py) 复用同一接口操作
+containerd/nerdctl。两者共用部署流水线、更新流程和卸载流程。
 
 设计要点 (见 docs/design.md §4.2):
 - 只依赖 host 的 run / run_stream / upload_file 三个能力, DT 测试用假 host;
@@ -200,6 +203,12 @@ class DockerOps:
         self._emit = log or _noop_log
         self._cancelled = cancelled or (lambda: False)
         self.compose_cmd = "docker compose"
+        self.cli = "docker"
+        self.runtime_name = "docker"
+        self.runtime_title = "Docker"
+        self.runtime_kind = "docker"
+        # docker compose 支持 --no-deps；nerdctl compose 的 up 尚未实现该参数
+        self.recreate_flags = "--force-recreate --no-deps"
         self._has_curl: Optional[bool] = None
 
     def log(self, message: str, level: str = "info"):
@@ -255,7 +264,8 @@ class DockerOps:
             return False
         query = shlex.quote(image)
         result = self.host.run(
-            "docker images --filter reference=%s --format '{{.Repository}}:{{.Tag}}'" % query
+            "%s images --filter reference=%s --format '{{.Repository}}:{{.Tag}}'"
+            % (self.cli, query)
         )
         return result.code == 0 and bool(result.out.strip())
 
@@ -282,7 +292,8 @@ class DockerOps:
 
     def list_images(self) -> list:
         """执行机本地镜像列表 (repository:tag 形式, 跳过 <none> 悬空镜像)."""
-        result = self.host.run("docker images --format '{{.Repository}}:{{.Tag}}'")
+        result = self.host.run(
+            "%s images --format '{{.Repository}}:{{.Tag}}'" % self.cli)
         if result.code != 0:
             raise DockerError(
                 "无法列出执行机镜像 (%s)" % excerpt(result.combined))
@@ -358,7 +369,7 @@ class DockerOps:
         """探测执行机上由本工具部署的监控栈.
 
         容器名已可由用户自定义 (同机多套栈), 探测不依赖容器名:
-        ① 只看 compose 容器 (docker ps --filter label=com.docker.compose.
+        ① 只看 compose 容器 (docker/nerdctl ps --filter label=com.docker.compose.
         project), 每个容器经 compose working_dir 标签定位部署目录;
         ② 目录里有部署标记文件 .ucmobs-deploy.json -> 本工具部署
           (容器名无论是否自定义都能识别);
@@ -373,8 +384,8 @@ class DockerOps:
         """
         found: dict = {}
         ps = self.host.run(
-            "docker ps -a --filter label=com.docker.compose.project "
-            "--format '{{.Names}}|{{.Image}}|{{.Status}}'")
+            "%s ps -a --filter label=com.docker.compose.project "
+            "--format '{{.Names}}|{{.Image}}|{{.Status}}'" % self.cli)
         if ps.code == 0:
             for line in (ps.out or "").splitlines():
                 parts = [p.strip() for p in line.split("|")]
@@ -419,24 +430,24 @@ class DockerOps:
         超时(远端无响应)转换为退出码 1 的结果而非异常, 便于上层弹窗重试.
         """
         image = normalize_image(image)
-        self.log("开始 docker pull %s ..." % image)
+        self.log("开始 %s pull %s ..." % (self.runtime_name, image))
         try:
             result = self.host.run_stream(
-                "docker pull %s" % shlex.quote(image), timeout=1800,
+                "%s pull %s" % (self.cli, shlex.quote(image)), timeout=1800,
                 on_line=on_line, on_idle=on_idle, idle_interval=idle_interval,
             )
         except RemoteError as exc:
-            self.log("docker pull 中断: %s" % exc, "error")
+            self.log("%s pull 中断: %s" % (self.runtime_name, exc), "error")
             return CommandResult(
                 1,
-                "docker pull 超时中断: 远端长时间无响应, 网络可能不通或 registry "
-                "不可达 (%s)" % exc,
+                "%s pull 超时中断: 远端长时间无响应, 网络可能不通或 registry "
+                "不可达 (%s)" % (self.runtime_name, exc),
                 "",
             )
         if result.code == 0:
-            self.log("docker pull 完成: %s" % image, "ok")
+            self.log("%s pull 完成: %s" % (self.runtime_name, image), "ok")
         else:
-            self.log("docker pull 失败 (退出码 %d)" % result.code, "error")
+            self.log("%s pull 失败 (退出码 %d)" % (self.runtime_name, result.code), "error")
         return result
 
     def load_tar(self, svc: str, local_tar: str, image: str,
@@ -458,16 +469,18 @@ class DockerOps:
         self.make_dirs(remote_images_dir)
         self.log("上传镜像包 %s (%s) 到执行机 ..." % (base, human_size(size)))
         self.host.upload_file(local_tar, remote_tar, progress=on_progress)
-        self.log("镜像包上传完成, 执行 docker load ...")
+        self.log("镜像包上传完成, 执行 %s load ..." % self.runtime_name)
         result = self.host.run_stream(
-            "docker load -i %s" % shlex.quote(remote_tar), timeout=1800, on_line=on_line
+            "%s load -i %s" % (self.cli, shlex.quote(remote_tar)), timeout=1800,
+            on_line=on_line
         )
         self.host.run("rm -f %s" % shlex.quote(remote_tar))
 
         if result.code != 0:
             output = (result.out or "") + (result.err or "")
             raise DockerError(
-                "docker load 失败 (退出码 %d): %s" % (result.code, excerpt(output))
+                "%s load 失败 (退出码 %d): %s"
+                % (self.runtime_name, result.code, excerpt(output))
             )
         names = re.findall(r"Loaded image: (\S+)", result.out)
         ids = re.findall(r"Loaded image ID: (\S+)", result.out)
@@ -488,7 +501,8 @@ class DockerOps:
             return effective
         if ids:
             # 包内只有镜像 ID (未打 tag 的包): 重打标签, 目标名指向刚导入的镜像
-            tag_result = self.host.run("docker tag %s %s" % (shlex.quote(ids[0]), shlex.quote(image)))
+            tag_result = self.host.run(
+                "%s tag %s %s" % (self.cli, shlex.quote(ids[0]), shlex.quote(image)))
             if tag_result.code == 0:
                 self.log("镜像已重打标签为 %s" % image, "ok")
                 return image
@@ -499,7 +513,8 @@ class DockerOps:
             self.log("镜像导入完成, 目标镜像名 %s 可用" % image, "ok")
             return image
         raise DockerError(
-            "docker load 完成, 但未检测到镜像 %s (输出: %s)" % (image, excerpt(result.out))
+            "%s load 完成, 但未检测到镜像 %s (输出: %s)"
+            % (self.runtime_name, image, excerpt(result.out))
         )
 
     # ------------------------------------------------------------ compose
@@ -559,11 +574,11 @@ class DockerOps:
         --no-deps 保证只重建目标服务, Grafana 不受影响。数据卷为宿主机
         bind mount, 重建不会丢历史数据。
         """
-        self.log("执行 %s up -d --force-recreate --no-deps %s ..."
-                 % (self.compose_cmd, service))
+        self.log("执行 %s up -d %s %s ..."
+                 % (self.compose_cmd, self.recreate_flags, service))
         return self.host.run_stream(
-            self._in_dir(remote_dir, "up -d --force-recreate --no-deps %s"
-                         % shlex.quote(service)),
+            self._in_dir(remote_dir, "up -d %s %s"
+                         % (self.recreate_flags, shlex.quote(service))),
             timeout=300, on_line=on_line,
         )
 
@@ -675,12 +690,12 @@ class DockerOps:
         端口冲突检查只豁免"自己"的容器; 其它容器占用的端口必须算冲突,
         否则同机第二套栈会放行到 compose up 才报 port is already allocated.
         """
-        command = "docker ps --format '{{.Ports}}'"
+        command = "%s ps --format '{{.Ports}}'" % self.cli
         if own_dir:
-            command = ("docker ps --filter %s --format '{{.Ports}}'"
-                       % shlex.quote(
+            command = ("%s ps --filter %s --format '{{.Ports}}'" % (
+                       self.cli, shlex.quote(
                            "label=com.docker.compose.project.working_dir="
-                           + own_dir.rstrip("/")))
+                           + own_dir.rstrip("/"))))
         result = self.host.run(command)
         ports: Set[int] = set()
         for segment in (result.out or "").replace(",", " ").split():

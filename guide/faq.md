@@ -8,9 +8,10 @@
 
 ## 提示缺少 Docker 或 Docker Compose
 
-先在执行机安装 Docker Engine 与 Docker Compose；工具会自动探测 `docker compose`（插件）或独立 `docker-compose`。
+工具优先使用 Docker；没有 Docker 时会自动改用 containerd/nerdctl。先确认执行机已安装下列任一运行时：
 
-如果执行机没有 Docker、只有 containerd，GUI 一键部署暂不可用，请改用 [containerd 手动部署](containerd.md)。
+- Docker Engine 与 Docker Compose（工具自动探测 `docker compose` 插件或独立 `docker-compose`）
+- containerd + `nerdctl`（含 `nerdctl compose` 和 CNI 插件），见 [containerd 部署（无 Docker）](containerd.md)
 
 ## 端口被占用
 
@@ -56,4 +57,4 @@
 
 ## 还有问题？
 
-点击 **导出日志…** 保存完整日志，并附上操作系统、Docker 版本、部署目录与复现步骤反馈。
+点击 **导出日志…** 保存完整日志，并附上操作系统、容器运行时版本（Docker 或 nerdctl/containerd）、部署目录与复现步骤反馈。

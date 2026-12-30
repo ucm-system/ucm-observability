@@ -6,7 +6,7 @@
 
 从 [GitHub Releases](https://github.com/ucm-system/ucm-observability/releases) 下载 `UCMObsDeploy.exe`，双击运行。Windows SmartScreen 可能需要手动确认。
 
-工具启动后默认处于 **联网: 自动 docker pull** 模式。`UCMObsDeploy.exe` 是独立可执行文件，不需要安装 Python。
+工具启动后默认处于 **联网: 自动拉取镜像** 模式。`UCMObsDeploy.exe` 是独立可执行文件，不需要安装 Python。
 
 > 也可以从源码运行：在 `prometheus_grafana/windows_deploy/` 下执行 `pythonw deploy_client.pyw`（需要 Python 3.11+）。
 
@@ -18,7 +18,7 @@
 - **端口**：SSH 端口，默认 `22`
 - **用户名 / 密码**：执行机的 SSH 登录凭据
 
-点击 **连接测试**。成功后右侧显示 `已连接 用户@主机`，日志显示 Docker 版本与执行机 CPU 架构。
+点击 **连接测试**。成功后右侧显示 `已连接 用户@主机`，日志显示容器运行时版本（Docker 或 nerdctl/containerd）与执行机 CPU 架构。
 
 ![SSH 连接示例](assets/screenshots/step-01-connect.png)
 
@@ -31,7 +31,7 @@
 
 | 选项 | 适用场景 |
 |------|----------|
-| **联网: 自动 docker pull** | 执行机能访问镜像仓库，工具自动拉取 |
+| **联网: 自动拉取镜像** | 执行机能访问镜像仓库，工具自动拉取 |
 | **离线: 导入本地镜像包** | 执行机无法联网，提前下载 `.tar` 后上传导入 |
 | **执行机: 使用已有镜像** | 执行机已经 pull 或导入过所需镜像 |
 
@@ -40,6 +40,8 @@
 ![联网镜像方式](assets/screenshots/step-02-image-online.png)
 
 离线与执行机模式见 [配置说明](configuration.md#image-modes)。
+
+> 执行机没有 Docker、只有 containerd？安装 nerdctl 后工具会自动切换运行时，见 [containerd 部署（无 Docker）](containerd.md)。
 
 ## 4. 设置部署目录和 vLLM 服务地址
 
