@@ -1,6 +1,6 @@
 # UCM Prometheus + Grafana 部署工具
 
-> **在线用户指南（带每步截图）**: [ucm-observability.readthedocs.io](https://ucm-observability.readthedocs.io/)
+> **在线用户指南（带每步截图）**: [ucm-system.github.io/ucm-observability](https://ucm-system.github.io/ucm-observability/)
 >
 > 开发文档: [架构设计](docs/design.md) | [用户使用手册](docs/user-guide.md) | [DT 测试报告](docs/dt-test-report.md) | [构建指南](prometheus_grafana/windows_deploy/Readme.md)
 
@@ -42,7 +42,7 @@
 - Prometheus 镜像包: https://github.com/ucm-system/grafana-prom-images
 还支持部署目录数据持久化（Prometheus 指标保留 15 天 / 10GB 自动封顶，防止写满磁盘）、端口冲突检测、一键卸载（可选保留数据）。
 
-详细操作说明见 [在线用户指南](https://ucm-observability.readthedocs.io/)（含每步操作截图）；[仓库详细文本版](docs/user-guide.md)。
+详细操作说明见 [在线用户指南](https://ucm-system.github.io/ucm-observability/)（含每步操作截图）；[仓库详细文本版](docs/user-guide.md)。
 
 ### 访问
 打开网页浏览器，输入 Grafana 访问地址（登录提示修改密码），运行推理测试后等待几分钟，即可查看指标
