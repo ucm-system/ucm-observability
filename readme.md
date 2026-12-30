@@ -15,7 +15,7 @@
 ## 一键部署（for Windows PC）
 
 一键将 Prometheus + Grafana 监控栈部署到远程服务器。
-<img width="622" height="522" alt="image" src="https://github.com/user-attachments/assets/2c7825d7-c4ce-4524-ba8c-c43b21aa12bb" />
+<img width="900" alt="UCM Observability 一键部署界面" src="docs/images/ucmobs-deploy-ui.png" />
 
 ### 安装
 请到发布页面下载对应的安装包：[Release page](https://github.com/ucm-system/ucm-observability/releases)
