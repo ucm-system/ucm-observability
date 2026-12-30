@@ -5,14 +5,14 @@
 > 开发文档: [架构设计](docs/design.md) | [用户使用手册](docs/user-guide.md) | [DT 测试报告](docs/dt-test-report.md) | [构建指南](prometheus_grafana/windows_deploy/Readme.md)
 
 ## 前置准备工作
-- 远程服务器已安装 docker、docker compose，下载：
-    - [`docker`](https://docs.docker.com/engine/install/)
-    - [`docker compose`](https://docs.docker.com/compose/install/linux/#install-using-the-repository)
+- 远程服务器已安装以下任一容器运行时：
+    - Docker + Docker Compose：[`docker`](https://docs.docker.com/engine/install/)、[`docker compose`](https://docs.docker.com/compose/install/linux/#install-using-the-repository)
+    - containerd + `nerdctl`（含 `nerdctl compose`）：工具会自动检测并使用，详见 [containerd 部署指南](https://ucm-system.github.io/ucm-observability/containerd/)
 - 已启动 vllm 推理服务
-- 部署 Prometheus + Grafana 服务需要的镜像 'Grafana/Prometheus:latest'，如果未找到，部署工具会尝试 `docker pull` 下载，也可以从以下地址下载并导入镜像至服务器:
+- 部署 Prometheus + Grafana 服务需要的镜像 'Grafana/Prometheus:latest'，如果未找到，部署工具会自动拉取（Docker/containerd 均可），也可以从以下地址下载并导入镜像至服务器:
 - [Grafana 镜像下载](https://github.com/ucm-system/grafana-prom-images)
 - [Prometheus 镜像下载](https://github.com/ucm-system/grafana-prom-images)
-- 执行机没有 Docker、只有 containerd？见 [containerd 手动部署指南](https://ucm-system.github.io/ucm-observability/containerd/)
+- 执行机没有 Docker、只有 containerd？工具会自动切换到 containerd/nerdctl，见 [containerd 部署指南](https://ucm-system.github.io/ucm-observability/containerd/)
 
 
 ## 一键部署（for Windows PC）
@@ -29,7 +29,7 @@
 在 windows pc 上打开 `dist/UCMObsDeploy.exe`，连接到远程服务器，并填写关键信息，一键部署
 - 填写远程服务器 SSH 连接信息 (主机、端口、用户名、密码)
 - 点击 "连接测试" 确认连接正常 (连接后显示部署目录实际路径与磁盘剩余空间)
-- 选择镜像获取方式: **联网** (自动 docker pull) 或 **离线** (选择本地镜像包导入, 附可点击下载地址; 选包预检包内镜像与 CPU 架构, 无效包当场拒绝)
+- 选择镜像获取方式: **联网** (自动拉取镜像) 或 **离线** (选择本地镜像包导入, 附可点击下载地址; 选包预检包内镜像与 CPU 架构, 无效包当场拒绝)
 - 确认容器镜像名称与端口是否正确 (自动从 `docker-compose.yaml` 读取)
 - 选择部署目录 (自配置, 默认 `~/ucm-observability`; 可手输或点 "浏览…" 在远端目录树中选择/新建; 存放配置/面板与监控数据, 建议放数据盘预留 2GB+)
 - 填写 vLLM 服务地址 (一个服务一个输入框, "+ 添加服务" 增加框; 推荐 `ip:port` 格式, 兼容 `http://ip:port` / `http://ip:port/v1` 自动归一化)
@@ -38,7 +38,7 @@
 - 界面逐步显示 8 个部署步骤（连接 → 环境检查(含磁盘空间) → 镜像准备 → 生成配置 → 上传 → 启动 → 健康检查 → 完成）与实时日志
 - 部署成功后自动打开 Grafana，账号密码 admin / admin；也可点击 "打开 Grafana 面板" 按钮
 
-镜像获取方式二选一：**联网**时镜像不在服务器上自动 `docker pull`；**离线**时上传本地镜像包导入（界面显式选择模式，离线模式附带可点击的离线镜像包下载地址）：
+镜像获取方式二选一：**联网**时镜像不在服务器上自动拉取（Docker 用 `docker pull`，containerd 用 `nerdctl pull`）；**离线**时上传本地镜像包导入（界面显式选择模式，离线模式附带可点击的离线镜像包下载地址）：
 - Grafana 镜像包: https://github.com/ucm-system/grafana-prom-images
 - Prometheus 镜像包: https://github.com/ucm-system/grafana-prom-images
 还支持部署目录数据持久化（Prometheus 指标保留 15 天 / 10GB 自动封顶，防止写满磁盘）、端口冲突检测、一键卸载（可选保留数据）。
@@ -67,7 +67,7 @@ cd prometheus_grafana
 docker compose down
 ```
 
-执行机没有 Docker、只有 containerd 时，可改用 nerdctl compose 手动部署：见 [containerd 手动部署指南](https://ucm-system.github.io/ucm-observability/containerd/)。
+Windows 工具会在没有 Docker 时自动回退到 containerd/nerdctl；执行机安装 `nerdctl`（含 compose）即可，见 [containerd 部署指南](https://ucm-system.github.io/ucm-observability/containerd/)。
 
 
 ## 开发与测试

@@ -22,6 +22,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 import tkinter as tk
 
 from ..core.dashboards import validate_dashboard_file
+from ..core.containerd import detect_container_runtime
 from ..core.deploy import (DeployConfig, DeployEvents, DeployPipeline,
                            Interaction, UninstallFlow, UpdateFlow,
                            format_free_mb, normalize_target,
@@ -147,7 +148,7 @@ class UiInteraction(Interaction):
 
             buttons = ttk.Frame(frame)
             buttons.pack(fill="x", pady=(12, 0))
-            ttk.Button(buttons, text="重试 docker pull",
+            ttk.Button(buttons, text="重试拉取镜像",
                        command=lambda: _pick("pull")).pack(side="left")
             ttk.Button(buttons, text="选择本地镜像包…",
                        command=lambda: _pick("tar")).pack(side="left", padx=8)
@@ -310,7 +311,7 @@ class DeployApp(tk.Tk):
         radios.pack(anchor="w")
         self.frm_mode_radios = radios
         for value, text in (
-                ("online", "联网: 自动 docker pull"),
+                ("online", "联网: 自动拉取镜像"),
                 ("offline", "离线: 导入本地镜像包"),
                 ("host", "执行机: 使用已有镜像")):
             ttk.Radiobutton(radios, text=text, value=value,
@@ -828,7 +829,7 @@ class DeployApp(tk.Tk):
             self.log("SSH 连接成功", "ok")
             self._save_config()
             self.post(self.var_conn_state.set, "已连接 %s@%s" % (user, host))
-            docker = DockerOps(self.remote, log=self.log)
+            docker = detect_container_runtime(self.remote, log=self.log)
             version = docker.check_docker()
             self.set_status("已连接 %s@%s (%s)" % (user, host, version))
             self._refresh_dir_info()
@@ -1073,12 +1074,12 @@ class DeployApp(tk.Tk):
                 self.set_status("依赖缺失")
                 return
             self._ensure_connection()
-            images = DockerOps(self.remote).list_images()
+            images = detect_container_runtime(self.remote).list_images()
             if not images:
-                self.log("执行机上没有本地镜像 (docker images 为空)", "warn")
+                self.log("执行机上没有本地镜像 (images 为空)", "warn")
                 self.set_status("执行机无可用镜像")
                 self.post(self.notify, "无可用镜像",
-                          "执行机上没有任何本地镜像 (docker images 为空).\n"
+                          "执行机上没有任何本地镜像.\n"
                           "请先在执行机上拉取/导入镜像, 或改用联网/离线模式获取镜像",
                           "warn")
                 return
@@ -1184,7 +1185,7 @@ class DeployApp(tk.Tk):
         return dict(self.offline_tars)
 
     _IMAGE_MODE_LABELS = {
-        "online": "联网自动 docker pull",
+        "online": "联网自动拉取镜像",
         "offline": "离线导入本地镜像包",
         "host": "使用执行机已有镜像",
     }
@@ -1252,8 +1253,8 @@ class DeployApp(tk.Tk):
                 return
             events = UiEvents(self)
             interaction = UiInteraction(self)
-            docker = DockerOps(self.remote, log=events.on_log,
-                               cancelled=self.cancel_event.is_set)
+            docker = detect_container_runtime(
+                self.remote, log=events.on_log, cancelled=self.cancel_event.is_set)
             pipeline = DeployPipeline(
                 self.remote, docker, config, interaction, events,
                 cancel=self.cancel_event.is_set,
@@ -1319,7 +1320,7 @@ class DeployApp(tk.Tk):
                 self.set_status("依赖缺失")
                 return
             self._ensure_connection()
-            docker = DockerOps(self.remote)
+            docker = detect_container_runtime(self.remote)
             self.set_status("正在读取部署信息...")
             items = docker.find_deployments(
                 extra_dirs=[self._current_remote_dir()])
@@ -1410,8 +1411,8 @@ class DeployApp(tk.Tk):
             if not self._ensure_deps():
                 return
             events = UiEvents(self)
-            docker = DockerOps(self.remote, log=events.on_log,
-                                cancelled=self.cancel_event.is_set)
+            docker = detect_container_runtime(
+                self.remote, log=events.on_log, cancelled=self.cancel_event.is_set)
             flow = UpdateFlow(self.remote, docker, config, events,
                               cancel=self.cancel_event.is_set)
             result = flow.run()
@@ -1455,8 +1456,8 @@ class DeployApp(tk.Tk):
             return
         if not messagebox.askyesno(
                 "确认卸载",
-                "将在执行机上停止并移除 %s 的监控栈容器 (自动探测 docker compose / "
-                "docker-compose).\n是否继续?" % remote_dir):
+                "将在执行机上停止并移除 %s 的监控栈容器 (自动探测 Docker Compose "
+                "或 nerdctl compose).\n是否继续?" % remote_dir):
             return
         remove_data = messagebox.askyesno(
             "数据目录",
@@ -1472,8 +1473,8 @@ class DeployApp(tk.Tk):
     def _worker_uninstall(self, remove_data, remote_dir):
         try:
             events = UiEvents(self)
-            docker = DockerOps(self.remote, log=events.on_log,
-                               cancelled=self.cancel_event.is_set)
+            docker = detect_container_runtime(
+                self.remote, log=events.on_log, cancelled=self.cancel_event.is_set)
             flow = UninstallFlow(docker, remote_dir, events,
                                  remove_data=remove_data)
             ok = flow.run()

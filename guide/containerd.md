@@ -1,104 +1,67 @@
-# 没有 Docker：用 containerd 部署
+# 没有 Docker：使用 containerd 部署
 
-当前 Windows 工具的一键部署依赖 Docker / Docker Compose。如果执行机只有 **containerd**，可以在执行机上按本页用 **nerdctl compose** 手动部署同一套 Prometheus + Grafana，并导入仓库内置的 vLLM 面板。
+执行机没有 Docker、只有 containerd 时，**不需要手工执行部署命令**。工具连接执行机后会自动选择容器运行时：Docker 不可用但 `nerdctl` 可用时，自动切换到 containerd/nerdctl，继续通过同一个 Windows 界面完成一键部署、增量更新、查看和卸载。
 
-!!! info "为什么使用 nerdctl"
-    nerdctl 是 containerd 的命令行客户端，直接连接 containerd，不需要 Docker 引擎。原生 `ctr` 也能运行容器，但需要自行处理 CNI 网络、端口映射、DNS 和重启策略；nerdctl 兼容 Compose，可以直接复用本仓库的配置。
+!!! info "运行时选择规则"
+    - Docker 和 Docker Compose 可用：使用 Docker（优先）
+    - 没有 Docker，但 containerd + `nerdctl` 可用：自动使用 containerd/nerdctl
+    - 两者都不可用：界面报错并提示安装
 
-    本页以 rootful containerd、部署目录 `/data/ucm-observability`、端口 `9090` / `3000` 为例。
+## 执行机准备
 
-## 1. 准备 nerdctl
+需要 Linux 执行机上有可用的 containerd 和 `nerdctl`：
 
-确认 containerd 正在运行。如果系统还没有 `nerdctl`，从 [nerdctl Releases](https://github.com/containerd/nerdctl/releases) 下载与执行机 CPU 架构匹配的 `nerdctl-full-<版本>-linux-<架构>.tar.gz`，解压到 `/usr/local`。完整包自带 nerdctl 和 CNI 插件：
+- containerd 正在运行
+- 已安装 `nerdctl`，并带有 `nerdctl compose` 与 CNI 插件
+- SSH 登录用户能直接运行 `nerdctl`（常见为 root，或已配置好 containerd 访问权限）
+
+如果还没有 `nerdctl`，从 [nerdctl Releases](https://github.com/containerd/nerdctl/releases) 下载 `nerdctl-full-<版本>-linux-<架构>.tar.gz`（完整包包含 nerdctl、runc 和 CNI 插件），解压到 `/usr/local` 后确认：
 
 ```bash
-sudo tar -C /usr/local -xzf nerdctl-full-*.tar.gz
 sudo systemctl enable --now containerd
+sudo tar -C /usr/local -xzf nerdctl-full-*.tar.gz
 sudo nerdctl info
+sudo nerdctl compose version
 ```
 
-`nerdctl info` 能显示 Server Version 即表示已连接 containerd。若提示找不到 CNI 插件，请确认安装的是包含 CNI 插件的 `nerdctl-full` 包。
+`nerdctl info` 能显示 containerd 信息、`nerdctl compose version` 有版本输出，即可回到 Windows 工具操作。
 
-## 2. 准备部署文件
+## 在工具中部署
 
-从仓库复制配置、面板和 containerd 专用 Compose 文件：
+使用方式与 Docker 环境完全相同，仍按 [快速开始](quickstart.md) 的 6 个界面步骤操作。
+
+1. 点击 **连接测试**。日志确认 `containerd / nerdctl` 可用，状态栏显示 `nerdctl version ...`。
+2. 选择镜像获取方式：
+   - **联网: 自动拉取镜像**：工具执行 `nerdctl pull`
+   - **离线: 导入本地镜像包**：上传镜像包后执行 `nerdctl load -i`
+   - **执行机: 使用已有镜像**：工具通过 `nerdctl images` 列出并选择本机镜像
+3. 填写部署目录、vLLM 地址、端口等配置，点击 **开始部署**。
+4. 工具自动生成 `docker-compose.yaml`（文件名与 Docker 模式相同）并执行 `nerdctl compose up -d --force-recreate`，随后仍进行容器状态和 Grafana 健康检查。
+5. 部署完成后同样点击 **打开 Grafana 面板**，默认账号密码仍为 `admin / admin`。
+
+同一个界面的 **增量更新…**、**查看已部署…**、**卸载…** 也支持 containerd：
+
+- 增量更新 vLLM 地址时，工具通过 `nerdctl compose up -d --force-recreate prometheus` 重建 Prometheus
+- 仅上传面板时同样利用 Grafana file provider 自动加载
+- 查看已部署服务和卸载会按 nerdctl compose 项目定位部署目录
+
+> 如果 vLLM 和执行机在同一台机器，界面默认的 `host.docker.internal:8000` 在 containerd 模式下也可以直接使用；工具会自动在生成的 Compose 配置中映射 `host.docker.internal` 到宿主机。
+
+## 可选：手动检查
+
+以下命令仅用于排查问题，正常部署不需要手工执行：
 
 ```bash
-git clone --depth 1 https://github.com/ucm-system/ucm-observability.git /tmp/ucm-observability
-sudo mkdir -p /data/ucm-observability/prom-data /data/ucm-observability/grafana-data
-sudo cp -a /tmp/ucm-observability/prometheus_grafana/. /data/ucm-observability/
-sudo cp /tmp/ucm-observability/deploy/containerd/compose.yaml /data/ucm-observability/compose.containerd.yaml
-cd /data/ucm-observability
-```
-
-编辑 `prometheus.yml`，把 `targets` 改成执行机视角可达的 vLLM 地址（`ip:port`）：
-
-```yaml
-scrape_configs:
-  - job_name: vllm
-    static_configs:
-      - targets:
-          - 10.0.1.9:8000
-  - job_name: vllm-2
-    static_configs:
-      - targets:
-          - 10.0.1.10:8000
-```
-
-模板里的 `host.docker.internal` 是 Docker 的地址映射，containerd 场景请改成实际 IP；如果 vLLM 和执行机在同一台机器，请填写宿主机内网 IP，不要填 `127.0.0.1`。
-
-设置数据目录权限，避免 Prometheus / Grafana 因无写入权限反复重启：
-
-```bash
-sudo chown -R 65534:65534 /data/ucm-observability/prom-data
-sudo chown -R 472:472 /data/ucm-observability/grafana-data
-```
-
-## 3. 准备镜像
-
-联网时直接拉取固定版本：
-
-```bash
-sudo nerdctl pull prom/prometheus:v3.17.0
-sudo nerdctl pull grafana/grafana:13.4.0
-```
-
-离线时从 [grafana-prom-images](https://github.com/ucm-system/grafana-prom-images/releases) 下载与执行机架构一致的 tar 包，再导入 containerd。x86_64 用 `amd64`，ARM64 用 `arm64`：
-
-```bash
-sudo nerdctl load -i prometheus-v3.17.0-<arch>.tar
-sudo nerdctl load -i grafana-13.4.0-<arch>.tar
-sudo nerdctl images | grep -E 'prometheus|grafana'
-```
-
-如果使用其他版本，请同时修改 `compose.containerd.yaml` 中的 `image`，确保与已导入的镜像 tag 一致。
-
-## 4. 启动并验证
-
-```bash
-sudo nerdctl compose -f compose.containerd.yaml up -d
-sudo nerdctl compose -f compose.containerd.yaml ps
+sudo nerdctl ps
+sudo nerdctl compose -f /data/ucm-observability/docker-compose.yaml ps
 curl http://127.0.0.1:3000/api/health
 curl http://127.0.0.1:9090/-/ready
 ```
 
-两个服务启动后，打开 `http://<执行机IP>:3000`。默认账号密码为 `admin / admin`，面板位于 Grafana 的 **AI Monitoring** 文件夹；Prometheus 地址为 `http://<执行机IP>:9090`。
+## 常见问题
 
-`compose.containerd.yaml` 中 Grafana 通过 Compose 服务名 `prometheus:9090` 访问 Prometheus；如果 9090 是容器端口而非宿主机端口，请不要修改数据源地址。宿主机端口冲突时，只改 `ports` 左侧即可，例如 `"9091:9090"`。
-
-## 5. 日常维护
-
-修改 `prometheus.yml` 后重建 Prometheus 使配置生效：
-
-```bash
-sudo nerdctl compose -f compose.containerd.yaml up -d --force-recreate prometheus
-```
-
-自定义面板 JSON 放入 `/data/ucm-observability/dashboards/` 后，Grafana file provider 会在大约 10 秒内自动加载，无需重启。查看日志和停止服务：
-
-```bash
-sudo nerdctl compose -f compose.containerd.yaml logs -f grafana
-sudo nerdctl compose -f compose.containerd.yaml down
-```
-
-`down` 不会删除 `prom-data/`、`grafana-data/` 中的数据。当前 Windows 工具的一键部署、增量更新和卸载仍只面向 Docker 环境；在 containerd 环境中请使用本页的 `nerdctl compose` 命令管理。
+- **提示“未检测到可用的容器运行时”**：执行机需要安装 Docker + Docker Compose，或 containerd + `nerdctl`（含 `nerdctl compose`）。
+- **`nerdctl` 已安装但提示无法连接 containerd**：检查 `sudo systemctl status containerd`，确认 `sudo nerdctl info` 正常。
+- **提示 `nerdctl compose` 不可用**：确认安装的是包含 Compose 的 nerdctl 版本（推荐 `nerdctl-full`）。
+- **容器起来了但无法访问端口**：确认 nerdctl 的 CNI 插件已安装（使用 `nerdctl-full` 完整包）。
+- **同时安装 Docker 和 nerdctl 时**：工具优先使用 Docker；只有 Docker 不可用时才自动切换到 containerd/nerdctl。

@@ -19,18 +19,18 @@
 | 项目 | 要求 |
 |------|------|
 | 操作机 | Windows 10 / 11，能 SSH 连接执行机 |
-| 执行机 | Linux，已安装 Docker 和 Docker Compose |
+| 执行机 | Linux，已安装 Docker + Docker Compose，或 containerd + nerdctl（含 nerdctl compose） |
 | 被监控服务 | vLLM 已启动，并暴露 `/metrics` |
 | 磁盘 | 部署目录所在磁盘建议预留 **2GB 以上** |
 | 端口 | 默认 `9090`（Prometheus）和 `3000`（Grafana）未被占用 |
 
 !!! tip "执行机没有 Docker？"
-    如果执行机只有 containerd，可按 [containerd 手动部署](containerd.md) 使用 nerdctl compose 部署同一套监控面板。
+    如果执行机只有 containerd，安装 nerdctl 即可：工具会自动检测并切换到 containerd/nerdctl，继续一键部署。见 [containerd 部署（无 Docker）](containerd.md)。
 
 ## 阅读顺序
 
 1. [快速开始](quickstart.md)：按界面步骤完成第一次部署
-2. [containerd 部署（无 Docker）](containerd.md)：执行机只有 containerd 时手动部署
+2. [containerd 部署（无 Docker）](containerd.md)：执行机只有 containerd 时工具自动使用 nerdctl
 3. [配置说明](configuration.md)：三种镜像获取方式、部署目录、vLLM 地址说明
 4. [增量更新](incremental-update.md)：给已有监控栈追加服务或面板
 5. [查看与卸载](manage.md)：查找和清理已部署服务

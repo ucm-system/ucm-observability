@@ -402,7 +402,9 @@ class DeployPipeline:
 
     def _step_env(self, step: StepInfo) -> str:
         self._check_cancel()
-        self._progress(step, "检查 docker 与 docker compose ...")
+        runtime_name = getattr(self.docker, "runtime_name", "docker")
+        self._progress(step, "检查 %s 与 %s compose ..."
+                       % (runtime_name, runtime_name))
         self.docker.check_docker()
         self.docker.ensure_compose()
         self._progress(step, "检查执行机 CPU 架构 ...")
@@ -423,8 +425,8 @@ class DeployPipeline:
             )
             ok = self.interaction.confirm(
                 "端口被占用",
-                "以下端口已被非 docker 进程占用: %s\n是否仍要继续部署?"
-                % ", ".join(str(p) for p in conflicts),
+                "以下端口已被非 %s 进程占用: %s\n是否仍要继续部署?"
+                % (runtime_name, ", ".join(str(p) for p in conflicts)),
             )
             if not ok:
                 raise DeployFailed("用户取消: 端口被占用 (%s)"
@@ -571,7 +573,9 @@ class DeployPipeline:
             self._images[svc] = self._load_tar(step, svc, preselected, image)
             return self._images[svc]
 
-        self._progress(step, "[%s] 镜像 %s 不存在, 自动 docker pull ..." % (svc, image))
+        runtime_name = getattr(self.docker, "runtime_name", "docker")
+        self._progress(step, "[%s] 镜像 %s 不存在, 自动 %s pull ..."
+                       % (svc, image, runtime_name))
         result = self._pull(step, image)
         if result.code == 0 and self.docker.image_exists(image):
             self._check_image_arch(step, svc, image)
@@ -583,7 +587,8 @@ class DeployPipeline:
             if action == "abort":
                 raise DeployFailed("用户终止: 无法准备服务 [%s] 的镜像 %s" % (svc, image))
             if action == "pull":
-                self.log("[%s] 重试 docker pull (第 %d 次) ..." % (svc, attempt))
+                self.log("[%s] 重试 %s pull (第 %d 次) ..."
+                         % (svc, runtime_name, attempt))
                 result = self._pull(step, image)
                 if result.code == 0 and self.docker.image_exists(image):
                     self._check_image_arch(step, svc, image)
@@ -684,6 +689,7 @@ class DeployPipeline:
 
     def _pull(self, step: StepInfo, image: str):
         state = {"last_noisy_log": 0.0}
+        runtime_name = getattr(self.docker, "runtime_name", "docker")
 
         def _on_line(line: str):
             self._check_cancel()  # 有输出时也响应取消 (拉取中可随时中止)
@@ -696,15 +702,15 @@ class DeployPipeline:
                 # 进度行最多每 5 秒进一次主日志
                 if now - state["last_noisy_log"] >= self.PULL_LOG_THROTTLE_S:
                     state["last_noisy_log"] = now
-                    self.log("docker pull %s: %s" % (image, line.strip()))
+                    self.log("%s pull %s: %s" % (runtime_name, image, line.strip()))
             else:
                 # 里程碑行 (Pulling from / Digest / Status / 错误) 全部进主日志
-                self.log("docker pull %s: %s" % (image, line.strip()))
+                self.log("%s pull %s: %s" % (runtime_name, image, line.strip()))
 
         def _on_idle(elapsed: float):
             self._check_cancel()  # 静默期同样响应取消
-            message = ("docker pull %s 无新输出 %.0fs (下载较慢或网络不可达), "
-                       "可点 \"取消\" 中止 ..." % (image, elapsed))
+            message = ("%s pull %s 无新输出 %.0fs (下载较慢或网络不可达), "
+                       "可点 \"取消\" 中止 ..." % (runtime_name, image, elapsed))
             self.log(message, "warn")
             self._progress(step, "[%s] %s" % (image, message))
 
@@ -795,6 +801,7 @@ class DeployPipeline:
             "image_mode": self.config.image_mode,
             "images": dict(self._images),
             "containers": dict(self._containers),
+            "runtime": getattr(self.docker, "runtime_kind", "docker"),
             "ports": {"prometheus": int(self.config.prometheus_port),
                       "grafana": int(self.config.grafana_port)},
             "vllm_targets": list(self.config.vllm_targets),
@@ -841,6 +848,13 @@ class DeployPipeline:
             service["restart"] = "unless-stopped"
             if svc == "prometheus":
                 service["command"] = list(prometheus_command)
+                if getattr(self.docker, "runtime_kind", "docker") == "containerd":
+                    # host.docker.internal is the UI's default same-host target.
+                    # Docker Desktop provides it implicitly; nerdctl needs an
+                    # explicit host-gateway mapping (nerdctl >= 1.3).
+                    hosts = service.setdefault("extra_hosts", [])
+                    if "host.docker.internal:host-gateway" not in hosts:
+                        hosts.append("host.docker.internal:host-gateway")
             volumes = service.setdefault("volumes", [])
             if persistence[svc] not in volumes:
                 volumes.append(persistence[svc])
@@ -870,6 +884,7 @@ class DeployPipeline:
 
     def _step_start(self, step: StepInfo) -> str:
         self._check_cancel()
+        runtime_name = getattr(self.docker, "runtime_name", "docker")
         result = self.docker.compose_up(
             self._remote_dir,
             on_line=lambda line: self._progress(step, line),
@@ -877,19 +892,21 @@ class DeployPipeline:
         if result.code != 0:
             logs = self.docker.compose_logs(self._remote_dir)
             if logs.out.strip():
-                self.log("---- docker compose logs ----", "error")
+                self.log("---- %s compose logs ----" % runtime_name, "error")
                 self.log(logs.out.strip(), "error")
-            raise DeployFailed("docker compose up 失败 (退出码 %d), 详见日志" % result.code)
+            raise DeployFailed("%s compose up 失败 (退出码 %d), 详见日志"
+                               % (runtime_name, result.code))
         return "容器已启动"
 
     def _step_health(self, step: StepInfo) -> str:
         self._check_cancel()
+        runtime_name = getattr(self.docker, "runtime_name", "docker")
         ps = self.docker.compose_ps(self._remote_dir)
         self.log(ps.out.strip() or "(compose ps 无输出)")
         if not self.docker.all_containers_up(ps.out):
             logs = self.docker.compose_logs(self._remote_dir)
             if logs.out.strip():
-                self.log("---- docker compose logs ----", "error")
+                self.log("---- %s compose logs ----" % runtime_name, "error")
                 self.log(logs.out.strip(), "error")
             raise DeployFailed("容器未能正常运行, 详见日志")
 
@@ -905,12 +922,12 @@ class DeployPipeline:
                 raise DeployCancelled("等待 Grafana 就绪时取消")
             logs = self.docker.compose_logs(self._remote_dir)
             if logs.out.strip():
-                self.log("---- docker compose logs ----", "error")
+                self.log("---- %s compose logs ----" % runtime_name, "error")
                 self.log(logs.out.strip(), "error")
             grafana_logs = self.docker.compose_logs(self._remote_dir, tail=80,
                                                     service="grafana")
             if grafana_logs.out.strip():
-                self.log("---- docker compose logs grafana ----", "error")
+                self.log("---- %s compose logs grafana ----" % runtime_name, "error")
                 self.log(grafana_logs.out.strip(), "error")
             # 超时后区分两种情况: 容器还在运行 -> 多半是首次启动建库慢;
             # 容器已退出/重启 -> 崩溃, 提示语不同
@@ -1002,7 +1019,9 @@ class UninstallFlow:
             on_line=lambda line: self.events.on_progress(step, line),
         )
         if result.code != 0:
-            raise DeployFailed("docker compose down 失败: %s" % excerpt(result.combined))
+            runtime_name = getattr(self.docker, "runtime_name", "docker")
+            raise DeployFailed("%s compose down 失败: %s"
+                               % (runtime_name, excerpt(result.combined)))
         return "容器已停止并移除"
 
     def _step_clean(self, step: StepInfo) -> str:
