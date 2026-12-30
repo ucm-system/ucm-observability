@@ -49,7 +49,6 @@ extra_css:
 nav:
   - 首页: index.md
   - 快速开始: quickstart.md
-  - containerd 部署（无 Docker）: containerd.md
   - 配置说明: configuration.md
   - 增量更新: incremental-update.md
   - 查看与卸载: manage.md

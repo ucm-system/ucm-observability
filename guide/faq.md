@@ -11,7 +11,7 @@
 工具优先使用 Docker；没有 Docker 时会自动改用 containerd/nerdctl。先确认执行机已安装下列任一运行时：
 
 - Docker Engine 与 Docker Compose（工具自动探测 `docker compose` 插件或独立 `docker-compose`）
-- containerd + `nerdctl`（含 `nerdctl compose` 和 CNI 插件），见 [containerd 部署（无 Docker）](containerd.md)
+- containerd + `nerdctl`（含 `nerdctl compose` 和 CNI 插件），见 [配置说明中的 containerd 说明](configuration.md#containerd)
 
 ## 端口被占用
 

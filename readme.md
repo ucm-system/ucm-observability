@@ -7,12 +7,12 @@
 ## 前置准备工作
 - 远程服务器已安装以下任一容器运行时：
     - Docker + Docker Compose：[`docker`](https://docs.docker.com/engine/install/)、[`docker compose`](https://docs.docker.com/compose/install/linux/#install-using-the-repository)
-    - containerd + `nerdctl`（含 `nerdctl compose`）：工具会自动检测并使用，详见 [containerd 部署指南](https://ucm-system.github.io/ucm-observability/containerd/)
+    - containerd + `nerdctl`（含 `nerdctl compose`）：工具会自动检测并使用，详见 [containerd 说明](https://ucm-system.github.io/ucm-observability/configuration/#containerd)
 - 已启动 vllm 推理服务
 - 部署 Prometheus + Grafana 服务需要的镜像 'Grafana/Prometheus:latest'，如果未找到，部署工具会自动拉取（Docker/containerd 均可），也可以从以下地址下载并导入镜像至服务器:
 - [Grafana 镜像下载](https://github.com/ucm-system/grafana-prom-images)
 - [Prometheus 镜像下载](https://github.com/ucm-system/grafana-prom-images)
-- 执行机没有 Docker、只有 containerd？工具会自动切换到 containerd/nerdctl，见 [containerd 部署指南](https://ucm-system.github.io/ucm-observability/containerd/)
+- 执行机没有 Docker、只有 containerd？工具会自动切换到 containerd/nerdctl，见 [containerd 说明](https://ucm-system.github.io/ucm-observability/configuration/#containerd)
 
 
 ## 一键部署（for Windows PC）
@@ -67,7 +67,7 @@ cd prometheus_grafana
 docker compose down
 ```
 
-Windows 工具会在没有 Docker 时自动回退到 containerd/nerdctl；执行机安装 `nerdctl`（含 compose）即可，见 [containerd 部署指南](https://ucm-system.github.io/ucm-observability/containerd/)。
+Windows 工具会在没有 Docker 时自动回退到 containerd/nerdctl；执行机安装 `nerdctl`（含 compose）即可，见 [containerd 说明](https://ucm-system.github.io/ucm-observability/configuration/#containerd)。
 
 
 ## 开发与测试

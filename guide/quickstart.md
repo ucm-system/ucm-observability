@@ -41,7 +41,7 @@
 
 离线与执行机模式见 [配置说明](configuration.md#image-modes)。
 
-> 执行机没有 Docker、只有 containerd？安装 nerdctl 后工具会自动切换运行时，见 [containerd 部署（无 Docker）](containerd.md)。
+> 执行机没有 Docker、只有 containerd？安装 nerdctl 后工具会自动切换运行时，见 [配置说明中的 containerd 说明](configuration.md#containerd)。
 
 ## 4. 设置部署目录和 vLLM 服务地址
 

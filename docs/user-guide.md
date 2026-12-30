@@ -2,7 +2,7 @@
 
 > 推荐阅读：[在线图文用户指南](https://ucm-system.github.io/ucm-observability/) —— 每一步操作都配有截图和简明说明。本文是仓库内的详细文本版。
 
-> 执行机可使用 Docker，或 containerd + `nerdctl`（含 `nerdctl compose`）；工具会自动检测，无需手工切换。详见 [containerd 部署说明](https://ucm-system.github.io/ucm-observability/containerd/)。
+> 执行机可使用 Docker，或 containerd + `nerdctl`（含 `nerdctl compose`）；工具会自动检测，无需手工切换。详见 [containerd 说明](https://ucm-system.github.io/ucm-observability/configuration/#containerd)。
 
 本工具是一个 Windows 图形界面程序, 用于把 **Prometheus + Grafana** 监控栈一键部署到远程执行机 (Linux 服务器), 并自动导入 vLLM 监控面板。
 
